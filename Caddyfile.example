@@ -1,0 +1,7 @@
+# 把 relay.example.com 换成你的域名（不要带 https://），该域名的 A 记录要指向本机。
+# relay:8080 是 docker-compose 里的服务名，不用改。
+relay.example.com {
+    reverse_proxy relay:8080 {
+        header_up X-Real-IP {remote_host}
+    }
+}

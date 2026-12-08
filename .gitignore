@@ -21,3 +21,7 @@ __pycache__/
 
 # 依赖 DriveCat 源码的夹具生成脚本，只留在本地
 clients/userscript/test/fixtures/gen_*.py
+
+# 本地部署配置（从 *.example 复制后各自修改）
+/docker-compose.yml
+/Caddyfile

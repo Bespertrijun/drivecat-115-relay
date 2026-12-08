@@ -59,28 +59,50 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o relay ./cmd/relay
 
 ```bash
 docker build -t drivecat-115-relay .
-docker run -d --name relay -p 8080:8080 -v relay-data:/data \
+docker run -d --name relay -p 127.0.0.1:8080:8080 -v relay-data:/data \
   -e TRUST_PROXY_HEADER=X-Real-IP drivecat-115-relay
 ```
 
-镜像基于 `scratch`，只含一个静态二进制；以 UID 65532 运行，数据库在卷 `/data`。镜像自带 `HEALTHCHECK`（`/relay -healthcheck` 请求本机 `/healthz`）。
+镜像基于 `scratch`，只含一个静态二进制；以 UID 65532 运行，数据库在卷 `/data`。镜像自带 `HEALTHCHECK`（`/relay -healthcheck` 请求本机 `/healthz`）。端口只绑定本机，再由反向代理对外提供 HTTPS（见「部署说明」）；不要在 Relay 可被直接访问时信任 `TRUST_PROXY_HEADER`。
 
-docker compose：
+### 用 Docker Compose 部署（含 HTTPS）
 
-```yaml
-services:
-  relay:
-    build: .
-    restart: unless-stopped
-    ports: ["127.0.0.1:8080:8080"]
-    environment:
-      TRUST_PROXY_HEADER: X-Real-IP
-    volumes: ["relay-data:/data"]
-volumes:
-  relay-data:
+推荐方式：仓库自带 `docker-compose.example.yml` 和 `Caddyfile.example`，Relay 与 [Caddy](https://caddyserver.com/) 一起运行，Caddy 自动申请并续期 Let's Encrypt 证书，HTTP 自动跳转 HTTPS。
+
+准备：
+
+1. 给 Relay 准备一个域名（如 `relay.example.com`），添加 A 记录指向服务器公网 IP；没配好 IPv6 就不要加 AAAA 记录。用 Cloudflare 时先设为「仅 DNS」；
+2. 放行 80 和 443 端口（80 用于申请证书），且不被其他程序占用；
+3. 服务器在中国大陆时，域名需要 ICP 备案，否则 80/443 会被拦截。
+
+部署（在仓库目录下执行）：
+
+```bash
+cp docker-compose.example.yml docker-compose.yml
+cp Caddyfile.example Caddyfile             # 把 relay.example.com 改成你的域名
+mkdir -p data/relay data/caddy/data data/caddy/config
+chown -R 65532:65532 data/relay            # relay 以 UID 65532 运行，必须能写这个目录
+docker compose up -d --build
+docker compose logs -f caddy               # 出现 certificate obtained successfully 即证书就绪
+curl https://relay.example.com/healthz     # {"online_connections":0,"status":"ok"}
 ```
 
-挂载宿主机目录时，需让 UID 65532 可写：`chown -R 65532:65532 ./data`。
+`docker-compose.yml`、`Caddyfile` 与 `data/` 都已被 `.gitignore` 忽略，可以放心改。之后：
+
+- **更新**：`git pull && docker compose up -d --build`，`data/` 里的数据库和证书不受影响；
+- **备份**：`data/` 就是全部数据。备份前先 `docker compose stop relay`，备份完再 `docker compose start relay`；
+- **改了 Caddyfile**：`docker compose restart caddy`。
+
+常见问题：
+
+| 现象 | 原因 |
+|---|---|
+| relay 反复重启，日志 `unable to open database file (14)` | `data/relay` 不属于 UID 65532，执行上面的 `chown` 后 `docker compose restart relay` |
+| Caddy 日志 `lookup relay ... no such host`，访问返回 502 | relay 容器没起来，先看 `docker compose logs relay` |
+| 证书一直申请失败 | 域名解析未生效、80 端口没放行，或大陆服务器未备案 |
+| Caddy 启动失败，日志里有 `is a directory` | 启动前没创建 `Caddyfile`，Docker 自动建了同名目录：`docker compose down`，删掉该目录，复制示例后重新启动 |
+
+上线后日志里很快会出现大量 `/.env`、`/.git/HEAD`、`/wp-admin/…` 之类的请求，这是扫描器（新证书会公开记录在证书透明度日志里），Relay 一律返回 404，无需处理。
 
 ### 配置（环境变量）
 
@@ -137,7 +159,7 @@ server {
 # map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 ```
 
-Caddy 示例（自动 HTTPS，WebSocket 无需额外配置）：
+Caddy 示例（自动 HTTPS，WebSocket 无需额外配置；装在宿主机上时使用。用上面的 Compose 示例时 Caddy 已包含在内，配置见 `Caddyfile.example`）：
 
 ```
 relay.example.com {

@@ -1,0 +1,24 @@
+# Relay + Caddy（自动申请 / 续期 HTTPS 证书）。用法见 README「用 Docker Compose 部署（含 HTTPS）」：
+#   cp docker-compose.example.yml docker-compose.yml
+#   cp Caddyfile.example Caddyfile        # 把里面的域名改成你自己的
+#   mkdir -p data/relay data/caddy/data data/caddy/config
+#   chown -R 65532:65532 data/relay       # relay 以 UID 65532 运行，不改启动会报 unable to open database file (14)
+#   docker compose up -d --build
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      TRUST_PROXY_HEADER: X-Real-IP
+    volumes:
+      - ./data/relay:/data              # 数据库 relay.db
+    # 不映射端口：外面只能经 Caddy 访问，X-Real-IP 才可信
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy/data:/data         # 证书存这里，别删，否则会重复申请
+      - ./data/caddy/config:/config
