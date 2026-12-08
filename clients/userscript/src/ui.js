@@ -1,0 +1,756 @@
+'use strict';
+// 115 页面上的浮动按钮 + 对话框（Shadow DOM 隔离样式）。
+// 清单里的文件名来自不可信的分享方：只用 textContent / 文本节点输出，绝不拼 innerHTML。
+
+const { parseShareInput, deriveKeys, rawKeyFromLink, decryptManifest, ManifestError } = require('./dc115');
+const { RelayClient, RelayError, describeRelayError, normalizeRelayBase } = require('./relay');
+const { Api115 } = require('./api115');
+const { ImportJob, STATUS_LABELS, DEFAULTS } = require('./runner');
+const { buildTree, Selection, formatSize } = require('./tree');
+
+const CSS = `
+:host { all: initial; }
+.fab { position: fixed; right: 24px; bottom: 96px; z-index: 2147483000; padding: 8px 14px; border: none;
+  border-radius: 18px; background: #2777f8; color: #fff; font: 13px/1.4 system-ui, sans-serif;
+  box-shadow: 0 2px 8px rgba(0,0,0,.25); cursor: pointer; }
+.fab:hover { background: #1a66e0; }
+.overlay { position: fixed; inset: 0; z-index: 2147483001; background: rgba(0,0,0,.35); display: flex;
+  align-items: center; justify-content: center; color: #222;
+  font: 13px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+.overlay[hidden] { display: none; }
+.dialog { width: min(780px, 94vw); max-height: 88vh; background: #fff; border-radius: 8px; display: flex;
+  flex-direction: column; box-shadow: 0 8px 32px rgba(0,0,0,.3); }
+.head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #eee; }
+.title { flex: 1; font-weight: 600; font-size: 15px; }
+.icon { border: none; background: none; font: inherit; cursor: pointer; color: #666; padding: 2px 6px; }
+.icon:hover { color: #000; }
+.body { padding: 12px 14px; overflow: auto; flex: 1; min-height: 120px; }
+.foot { display: flex; gap: 8px; justify-content: flex-end; align-items: center; padding: 10px 14px;
+  border-top: 1px solid #eee; flex-wrap: wrap; }
+.foot .spacer { flex: 1; }
+.btn { padding: 6px 14px; border: 1px solid #ccc; border-radius: 4px; background: #fff; cursor: pointer; font: inherit; }
+.btn.primary { background: #2777f8; border-color: #2777f8; color: #fff; }
+.btn:disabled { opacity: .5; cursor: default; }
+textarea, input.text { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid #ccc;
+  border-radius: 4px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+textarea { resize: vertical; }
+.field { display: block; margin: 10px 0; }
+.field > span { display: block; color: #555; margin-bottom: 4px; }
+.error { color: #d93025; margin: 8px 0; white-space: pre-wrap; word-break: break-all; }
+.warn { color: #8a4b00; background: #fff4e5; padding: 6px 8px; border-radius: 4px; margin: 6px 0; }
+.note { color: #888; font-size: 12px; margin-top: 8px; }
+.info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; color: #444; }
+.info b { font-weight: 600; }
+.tree { border: 1px solid #eee; border-radius: 4px; max-height: 44vh; overflow: auto; padding: 4px 0; }
+.row { display: flex; align-items: center; gap: 6px; padding: 2px 8px; white-space: nowrap; }
+.row:hover { background: #f5f8ff; }
+.caret { width: 14px; cursor: pointer; color: #888; user-select: none; text-align: center; flex: none; }
+.name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.size { color: #888; font-size: 12px; flex: none; }
+.target { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.target input.text { width: 220px; }
+.path { color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 120px; }
+.bar { height: 6px; background: #eee; border-radius: 3px; overflow: hidden; margin: 6px 0 10px; }
+.bar > div { height: 100%; background: #2777f8; width: 0; transition: width .2s; }
+.list { border: 1px solid #eee; border-radius: 4px; max-height: 48vh; overflow: auto; }
+.item { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 8px; border-bottom: 1px solid #f3f3f3; }
+.item .msg { grid-column: 1 / span 2; color: #888; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.item .msg:empty { display: none; }
+.badge { font-size: 12px; padding: 0 6px; border-radius: 8px; background: #eee; color: #555; white-space: nowrap; }
+.badge.success { background: #e6f4ea; color: #137333; }
+.badge.skipped, .badge.running { background: #e8f0fe; color: #1967d2; }
+.badge.unavailable { background: #f1f3f4; color: #5f6368; }
+.badge.share_offline, .badge.auth_expired { background: #fef7e0; color: #8a4b00; }
+.badge.failed { background: #fce8e6; color: #c5221f; }
+.summary { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+`;
+
+const LINK_ERRORS = {
+  empty: '请粘贴分享链接',
+  invalid_key: '链接不完整：缺少或损坏的密钥（# 之后的部分）',
+  invalid_share_id: '分享 ID 不正确',
+  invalid_relay: '链接里的 Relay 地址不正确',
+  not_a_share_link: '不是 dc115 分享链接',
+  unrecognized: '无法识别的链接：支持 https://…/s/…#k=…、dc115://… 和旧格式 115:// 行',
+};
+
+function linkErrorText(r) {
+  if (r.error === 'invalid_legacy_line') return `旧格式第 ${r.line} 行不正确，应为 115://路径|大小|sha1[|preid]`;
+  if (r.error === 'invalid_legacy_manifest') return r.message;
+  return LINK_ERRORS[r.error] || r.error;
+}
+
+function errText(e) {
+  if (e instanceof RelayError) return describeRelayError(e);
+  return e && e.message ? e.message : String(e);
+}
+
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else if (typeof v === 'boolean' || k === 'value') el[k] = v;
+      else el.setAttribute(k, String(v));
+    }
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(typeof c === 'string' || typeof c === 'number' ? String(c) : c);
+  }
+  return el;
+}
+
+function btn(label, onclick, cls = '') {
+  return h('button', { class: `btn ${cls}`.trim(), type: 'button', onclick }, label);
+}
+
+class App {
+  /**
+   * @param {object} deps
+   * @param {Function} deps.request GM 传输层
+   * @param {{get:(k:string,d:any)=>any, set:(k:string,v:any)=>void}} deps.settings
+   * @param {()=>string} [deps.getCurrentCid]
+   * @param {Api115} [deps.api] 测试时注入
+   */
+  constructor({ request, settings, getCurrentCid, api }) {
+    this.request = request;
+    this.settings = settings;
+    this.getCurrentCid = getCurrentCid || (() => '0');
+    this.api = api || new Api115({ request });
+    this.s = this._fresh();
+    this.view = 'input';
+    this._summaryQueued = false;
+    // 代号：每次开始 parse / unlock、每次换掉状态都 +1。异步步骤 await 回来后代号变了就放弃，
+    // 不把上一个链接的清单 / 密钥写进新链接的状态。
+    this._gen = 0;
+  }
+
+  _fresh() {
+    return {
+      inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
+      manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
+      targetCid: null, verifiedCid: null, starting: false, error: '',
+    };
+  }
+
+  /** 换成新的状态（丢弃当前链接 / 任务），并让进行中的异步步骤作废。 */
+  _reset(keep = {}) {
+    this._gen++;
+    this.s = { ...this._fresh(), ...keep };
+  }
+
+  /** 开始一个异步步骤：返回 stale()，await 之后调用，为 true 表示用户已经换了链接 / 状态。 */
+  _begin() {
+    const gen = ++this._gen;
+    const s = this.s;
+    return () => gen !== this._gen || s !== this.s;
+  }
+
+  /** 导入任务正在进行：离开 / 刷新页面会中断它。 */
+  isBusy() {
+    return !!(this.s.job && this.s.job.state === 'running');
+  }
+
+  /** window 的 beforeunload：任务进行中时让浏览器弹出「确定离开？」。 */
+  onBeforeUnload(ev) {
+    if (!this.isBusy()) return undefined;
+    const msg = '秒传导入任务正在进行，离开或刷新页面会中断任务';
+    ev.preventDefault();
+    ev.returnValue = msg; // 旧版 Chrome 需要设置 returnValue
+    return msg;
+  }
+
+  intervalMs() {
+    const v = Number(this.settings.get('intervalMs', DEFAULTS.intervalMs));
+    return Number.isFinite(v) && v >= 0 ? v : DEFAULTS.intervalMs;
+  }
+
+  // ── 外壳 ───────────────────────────────────────────────────────────────
+
+  mount() {
+    this.host = h('div', { id: 'dc115-rapid-host' });
+    const root = this.host.attachShadow({ mode: 'closed' });
+    this.fab = h('button', { class: 'fab', type: 'button', onclick: () => this.open() }, '秒传导入');
+    this.titleEl = h('div', { class: 'title' }, 'dc115 秒传导入');
+    this.bodyEl = h('div', { class: 'body' });
+    this.footEl = h('div', { class: 'foot' });
+    this.overlay = h('div', { class: 'overlay', hidden: true },
+      h('div', { class: 'dialog', role: 'dialog' },
+        h('div', { class: 'head' }, this.titleEl,
+          h('button', { class: 'icon', type: 'button', title: '设置', onclick: () => this.showSettings() }, '设置'),
+          h('button', { class: 'icon', type: 'button', title: '关闭', onclick: () => this.close() }, '×')),
+        this.bodyEl, this.footEl));
+    this.overlay.addEventListener('click', (ev) => {
+      if (ev.target === this.overlay) this.close();
+    });
+    root.append(h('style', { text: CSS }), this.fab, this.overlay);
+    (document.body || document.documentElement).append(this.host);
+  }
+
+  /**
+   * @param {object} [opts]
+   * @param {string} [opts.text] 要打开的链接（替换当前状态）
+   * @param {boolean} [opts.auto] 立即解析
+   * @param {boolean} [opts.fromHash] 链接来自页面地址 #dc115=…（任何网页都能构造）：连接 Relay 前先让用户确认
+   * @param {'settings'} [opts.view]
+   */
+  open(opts = {}) {
+    this.overlay.hidden = false;
+    if (opts.view === 'settings') return this.showSettings();
+    const job = this.s.job;
+    if (opts.text !== undefined) {
+      if (job && job.state === 'running') {
+        this.showProgress();
+        this.flash('当前导入任务还在进行，请等它结束（或取消）后再打开新的分享链接');
+        return undefined;
+      }
+      const left = job ? job.unfinishedCount() : 0;
+      if (left) {
+        const s = this.s;
+        return this.showConfirm('打开新的分享链接', [
+          `当前导入任务还有 ${left} 项没有完成（等待、失败、分享方离线或登录失效）。`,
+          '打开新的分享链接会放弃这个任务（已经导入到 115 的文件不受影响）。是否继续？',
+        ], {
+          cancel: '保留当前任务',
+          ok: '放弃并打开新链接',
+          onCancel: () => this.showProgress(),
+          onOk: () => (this.s === s ? this._openLink(opts) : undefined),
+        });
+      }
+      return this._openLink(opts);
+    }
+    if (this.s.job) return this.showProgress();
+    if (this.view === 'settings' || this.view === 'confirm') return this.showInput();
+    return this.render();
+  }
+
+  _openLink({ text, auto, fromHash }) {
+    this._reset({ inputText: text });
+    if (auto && fromHash) {
+      const host = this._relayHostFor(text);
+      if (host) {
+        const s = this.s;
+        return this.showConfirm('打开分享链接', [
+          `来自网页的分享链接，将连接 Relay：${host}，是否继续？`,
+          '只有确认后才会向这个地址发送请求。不认识这个地址请点“取消”。',
+        ], {
+          cancel: '取消',
+          ok: '继续',
+          onCancel: () => (this.s === s ? this.showInput() : undefined),
+          onOk: () => (this.s === s ? this.parse() : undefined),
+        });
+      }
+    }
+    this.showInput();
+    if (auto) return this.parse();
+    return undefined;
+  }
+
+  /** parse() 会连接的 Relay 主机；不会发请求（链接无效 / 旧格式 / 缺 Relay 地址）时返回 null。 */
+  _relayHostFor(text) {
+    const r = parseShareInput(text);
+    if (r.error || r.kind === 'legacy') return null;
+    const base = r.relay || this.settings.get('relayUrl', '');
+    if (!base) return null;
+    try {
+      return new URL(normalizeRelayBase(base)).host;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  showConfirm(title, lines, { ok, cancel, onOk, onCancel }) {
+    this.setView('confirm', title, lines.map((line) => h('div', { class: 'note' }, line)),
+      [btn(cancel, onCancel), btn(ok, onOk, 'primary')]);
+  }
+
+  close() {
+    this.overlay.hidden = true;
+  }
+
+  render() {
+    const views = {
+      input: () => this.showInput(), password: () => this.showPassword(), select: () => this.showSelect(),
+      progress: () => this.showProgress(), settings: () => this.showSettings(),
+    };
+    return (views[this.view] || views.input)();
+  }
+
+  setView(view, title, body, foot) {
+    this.view = view;
+    this.titleEl.textContent = title;
+    this.bodyEl.replaceChildren(...body.filter(Boolean));
+    this.footEl.replaceChildren(...foot.filter(Boolean));
+  }
+
+  flash(text) {
+    const el = h('div', { class: 'warn' }, text);
+    this.bodyEl.prepend(el);
+  }
+
+  showLoading(text) {
+    this.setView(this.view, this.titleEl.textContent, [h('div', { class: 'note' }, text)], []);
+  }
+
+  // ── 1. 输入链接 ────────────────────────────────────────────────────────
+
+  showInput(error) {
+    const ta = h('textarea', {
+      rows: 5,
+      placeholder: '粘贴分享链接，例如：\nhttps://relay.example.com/s/aB3k9Xm2Qp7Z#k=…\ndc115://aB3k9Xm2Qp7Z#…\n或旧格式（每行一条）：115://路径|大小|sha1[|preid]',
+    });
+    ta.value = this.s.inputText;
+    ta.addEventListener('input', () => {
+      this.s.inputText = ta.value;
+    });
+    let relayField = null;
+    if (this.s.needRelay) {
+      const input = h('input', { class: 'text', type: 'text', placeholder: 'https://relay.example.com' });
+      input.value = this.s.relayInput || this.settings.get('relayUrl', '') || '';
+      input.addEventListener('input', () => {
+        this.s.relayInput = input.value;
+      });
+      relayField = h('label', { class: 'field' }, h('span', {}, 'Relay 地址（此链接没有附带，可在“设置”里保存默认值）'), input);
+    }
+    const msg = error || this.s.error;
+    this.s.error = '';
+    this.setView('input', 'dc115 秒传导入', [
+      ta,
+      relayField,
+      msg ? h('div', { class: 'error' }, msg) : null,
+      h('div', { class: 'note' }, '链接里的密钥只在本页解密，不会发送给 Relay 或 115；Relay 只收到由它派生的鉴权令牌。'),
+    ], [btn('解析', () => this.parse(), 'primary')]);
+    setTimeout(() => ta.focus(), 0);
+  }
+
+  async parse() {
+    const stale = this._begin();
+    const s = this.s;
+    const r = parseShareInput(s.inputText);
+    if (r.error) return this.showInput(linkErrorText(r));
+    if (r.kind === 'legacy') {
+      s.legacy = true;
+      s.link = null;
+      s.manifest = r.manifest;
+      return this.showSelect();
+    }
+    s.legacy = false;
+    s.link = r;
+    const base = r.relay || s.relayInput || this.settings.get('relayUrl', '');
+    if (!base) {
+      s.needRelay = true;
+      return this.showInput('该链接没有附带 Relay 地址，请填写');
+    }
+    try {
+      s.relay = new RelayClient({ request: this.request, base });
+    } catch (e) {
+      s.needRelay = true;
+      return this.showInput(errText(e));
+    }
+    this.showLoading(`正在连接 Relay（${s.relay.host}）读取分享信息…`);
+    let meta;
+    try {
+      meta = await s.relay.meta(r.share_id);
+    } catch (e) {
+      if (stale()) return undefined;
+      return this.showInput(`读取分享信息失败：${errText(e)}`);
+    }
+    if (stale()) return undefined;
+    s.meta = meta;
+    if (meta.has_pwd) return this.showPassword();
+    return this.unlock('');
+  }
+
+  // ── 2. 提取码 ──────────────────────────────────────────────────────────
+
+  showPassword(error) {
+    const input = h('input', { class: 'text', type: 'password', placeholder: '提取码', autocomplete: 'off' });
+    const submit = () => this.unlock(input.value);
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') submit();
+    });
+    this.setView('password', '输入提取码', [
+      h('div', { class: 'info' }, h('span', {}, 'Relay：', h('b', {}, this.s.relay.host)), h('span', {}, `分享 ID：${this.s.link.share_id}`)),
+      h('label', { class: 'field' }, h('span', {}, '该分享设置了提取码（区分大小写）'), input),
+      error ? h('div', { class: 'error' }, error) : null,
+    ], [btn('返回', () => this.showInput()), btn('确定', submit, 'primary')]);
+    setTimeout(() => input.focus(), 0);
+  }
+
+  async unlock(pwd) {
+    const stale = this._begin();
+    const s = this.s;
+    const { link, relay } = s;
+    const hasPwd = !!(s.meta && s.meta.has_pwd);
+    this.showLoading('正在拉取并解密清单…');
+    try {
+      const keys = await deriveKeys(rawKeyFromLink(link), pwd);
+      if (stale()) return undefined;
+      const share = await relay.getShare(link.share_id, keys.authToken);
+      if (stale()) return undefined;
+      const manifest = await decryptManifest(keys.encKey, share.encrypted_manifest);
+      if (stale()) return undefined;
+      s.keys = keys;
+      s.manifest = manifest;
+      s.meta = { ...s.meta, ...share };
+      return this.showSelect();
+    } catch (e) {
+      if (stale()) return undefined;
+      if (e instanceof RelayError && e.code === 'invalid_auth_token') {
+        return hasPwd ? this.showPassword('提取码错误') : this.showInput('链接不完整或已失效（鉴权失败）');
+      }
+      if (e instanceof RelayError && e.code === 'too_many_attempts') {
+        return hasPwd ? this.showPassword(errText(e)) : this.showInput(errText(e));
+      }
+      if (e instanceof ManifestError && e.code === 'decrypt_failed' && hasPwd) return this.showPassword(e.message);
+      return this.showInput(errText(e));
+    }
+  }
+
+  // ── 3. 勾选 + 目标目录 ──────────────────────────────────────────────────
+
+  showSelect() {
+    const s = this.s;
+    if (!s.tree) {
+      s.tree = buildTree(s.manifest);
+      s.selection = new Selection(s.tree);
+      s.selection.setAll(true);
+      // 文件不多时默认全部展开，否则只展开第一层
+      const expandAll = s.tree.leafCount <= 200;
+      for (const [path, node] of s.tree.dirs) if (path && (expandAll || node.parent === s.tree.root)) s.expanded.add(path);
+    }
+    if (s.targetCid === null) s.targetCid = String(this.getCurrentCid() || '0');
+    const m = s.manifest;
+    const totalSize = m.items.reduce((acc, it) => acc + it.size, 0);
+
+    const info = h('div', { class: 'info' },
+      m.title ? h('span', {}, '标题：', h('b', {}, m.title)) : null,
+      h('span', {}, `${m.items.length} 个文件，${formatSize(totalSize)}`),
+      s.legacy ? h('span', {}, '旧格式（无 Relay）') : h('span', {}, 'Relay：', h('b', {}, s.relay.host)),
+      !s.legacy && s.meta ? h('span', {}, s.meta.online ? `分享方在线（${s.meta.online_providers || 1}）` : '分享方离线') : null);
+    const warns = [];
+    if (s.legacy) warns.push(h('div', { class: 'warn' }, '旧格式链接没有分享方应答：只有 115 直接秒传或可用本地信息（整文件 / preid）应答的文件能成功。'));
+    else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
+
+    this.treeEl = h('div', { class: 'tree' });
+    this.summaryEl = h('span', { class: 'note' });
+    this.renderTree();
+
+    const cidInput = h('input', { class: 'text', type: 'text', inputmode: 'numeric', title: '目标目录 cid（0 = 根目录）' });
+    cidInput.value = s.targetCid;
+    const pathEl = h('span', { class: 'path' });
+    const refreshPath = async () => {
+      const cid = cidInput.value.trim();
+      if (!/^\d+$/.test(cid)) {
+        pathEl.textContent = 'cid 只能是数字';
+        return;
+      }
+      s.targetCid = cid;
+      if (cid === '0') {
+        pathEl.textContent = '根目录';
+        return;
+      }
+      pathEl.textContent = '读取中…';
+      try {
+        const chain = await this.api.folderPath(cid);
+        s.verifiedCid = cid;
+        if (cidInput.value.trim() === cid) pathEl.textContent = `根目录/${chain.map((p) => p.name).join('/')}`;
+      } catch (e) {
+        if (s.verifiedCid === cid) s.verifiedCid = null;
+        if (cidInput.value.trim() === cid) pathEl.textContent = `（无法读取：${errText(e)}）`;
+      }
+    };
+    cidInput.addEventListener('change', refreshPath);
+    refreshPath();
+
+    this.setView('select', '选择要导入的文件', [
+      info, ...warns, this.treeEl,
+      h('div', { class: 'target' },
+        h('span', {}, '保存到 cid'), cidInput,
+        btn('当前目录', () => {
+          cidInput.value = String(this.getCurrentCid() || '0');
+          refreshPath();
+        }),
+        pathEl),
+    ], [
+      btn('全选', () => this.toggleAll(true)),
+      btn('全不选', () => this.toggleAll(false)),
+      this.summaryEl,
+      h('span', { class: 'spacer' }),
+      btn('返回', () => {
+        this._reset({ inputText: this.s.inputText });
+        this.showInput();
+      }),
+      btn('开始导入', () => this.startJob(cidInput.value.trim()), 'primary'),
+    ]);
+    this.updateSelSummary();
+  }
+
+  toggleAll(on) {
+    this.s.selection.setAll(on);
+    this.refreshChecks();
+  }
+
+  renderTree() {
+    const { tree, selection, expanded } = this.s;
+    this.checkRefs = [];
+    const rows = [];
+    // 用显式栈做先序遍历（不递归）；子项倒序入栈，出栈顺序就是显示顺序
+    const stack = [];
+    const pushKids = (node, level) => {
+      for (let i = node.sorted.length - 1; i >= 0; i--) stack.push([node.sorted[i], level]);
+    };
+    pushKids(tree.root, 0);
+    while (stack.length) {
+      const [kid, level] = stack.pop();
+      const cb = h('input', { type: 'checkbox' });
+      cb.addEventListener('change', () => {
+        selection.set(kid, cb.checked);
+        this.refreshChecks();
+      });
+      this.checkRefs.push([kid, cb]);
+      const isOpen = kid.isDir && expanded.has(kid.path);
+      const hasKids = kid.isDir && kid.sorted.length > 0;
+      const caret = h('span', { class: 'caret' }, hasKids ? (isOpen ? '▾' : '▸') : '');
+      if (hasKids) {
+        caret.addEventListener('click', () => {
+          if (expanded.has(kid.path)) expanded.delete(kid.path);
+          else expanded.add(kid.path);
+          const top = this.treeEl.scrollTop;
+          this.renderTree();
+          this.treeEl.scrollTop = top;
+        });
+      }
+      const label = kid.isDir
+        ? `${kid.name}/${hasKids ? '' : '（空目录）'}`
+        : kid.name;
+      rows.push(h('div', { class: 'row', style: `padding-left:${8 + level * 18}px` },
+        caret, cb, h('span', { class: 'name', title: kid.path }, label),
+        h('span', { class: 'size' }, kid.isDir ? (hasKids ? `${kid.fileCount} 个文件 · ${formatSize(kid.size)}` : '') : formatSize(kid.size))));
+      if (isOpen) pushKids(kid, level + 1);
+    }
+    this.treeEl.replaceChildren(...rows);
+    this.refreshChecks();
+  }
+
+  refreshChecks() {
+    const { selection } = this.s;
+    for (const [node, cb] of this.checkRefs || []) {
+      const st = selection.state(node);
+      cb.checked = st === 'all';
+      cb.indeterminate = st === 'some';
+    }
+    this.updateSelSummary();
+  }
+
+  updateSelSummary() {
+    if (!this.summaryEl || !this.s.selection) return;
+    const sum = this.s.selection.summary();
+    this.summaryEl.textContent = `已选 ${sum.files} 个文件（${formatSize(sum.size)}）${sum.dirs ? `，${sum.dirs} 个空目录` : ''}`;
+  }
+
+  async startJob(cid) {
+    const s = this.s;
+    if (s.starting || s.job) return undefined;
+    if (!/^\d+$/.test(cid)) return this.flash('目标目录 cid 只能是数字（0 = 根目录）');
+    const items = s.selection.selectedItems();
+    const emptyDirs = s.selection.selectedEmptyDirs();
+    if (!items.length && !emptyDirs.length) return this.flash('请至少勾选一个文件');
+    // 非根目录必须先确认它存在：115 列举不存在的 cid 时可能返回根目录，任务会误跑到根目录里
+    if (cid !== '0' && s.verifiedCid !== cid) {
+      s.starting = true;
+      try {
+        await this.api.folderPath(cid);
+        s.verifiedCid = cid;
+      } catch (e) {
+        if (this.s === s && this.view === 'select') {
+          this.flash(`无法确认目标目录 cid=${cid}：${errText(e)}。请检查 cid，或点“当前目录”`);
+        }
+        return undefined;
+      } finally {
+        s.starting = false;
+      }
+      if (this.s !== s || this.view !== 'select') return undefined;
+    }
+    s.targetCid = cid;
+    s.job = new ImportJob({
+      api: this.api,
+      relay: s.legacy ? null : s.relay,
+      share: s.legacy ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
+      manifest: s.manifest,
+      itemIds: items.map((it) => it.id),
+      emptyDirs,
+      targetCid: cid,
+      options: { intervalMs: this.intervalMs() },
+      onChange: (job, entry) => this.onJobChange(job, entry),
+    });
+    this.showProgress();
+    this.runJob('resume');
+    return undefined;
+  }
+
+  runJob(mode) {
+    const job = this.s.job;
+    job.run(mode).finally(() => {
+      this.updateFab();
+      if (this.view === 'progress') this.renderProgressFoot();
+    });
+    this.updateFab();
+  }
+
+  // ── 4. 进度 ────────────────────────────────────────────────────────────
+
+  showProgress() {
+    const job = this.s.job;
+    if (!job) return this.showInput();
+    this.rowMap = new Map();
+    const rows = [];
+    for (const entry of [...job.dirs, ...job.files]) {
+      const badge = h('span', { class: 'badge' });
+      const msg = h('div', { class: 'msg' });
+      const label = entry.type === 'dir' ? `${entry.path}/（空目录）` : entry.path;
+      rows.push(h('div', { class: 'item' }, h('span', { class: 'name', title: label }, label), badge, msg));
+      this.rowMap.set(entry, { badge, msg });
+      this.updateRow(entry);
+    }
+    this.progressSummary = h('div', { class: 'summary' });
+    this.progressBar = h('div');
+    this.progressState = h('div');
+    this.setView('progress', '导入进度', [
+      this.progressState,
+      h('div', { class: 'bar' }, this.progressBar),
+      this.progressSummary,
+      h('div', { class: 'list', style: 'margin-top:8px' }, rows),
+    ], []);
+    this.renderProgressHead();
+    this.renderProgressFoot();
+    return undefined;
+  }
+
+  updateRow(entry) {
+    const refs = this.rowMap && this.rowMap.get(entry);
+    if (!refs) return;
+    refs.badge.className = `badge ${entry.status}`;
+    refs.badge.textContent = STATUS_LABELS[entry.status] || entry.status;
+    refs.msg.textContent = entry.message || '';
+  }
+
+  onJobChange(job, entry) {
+    if (job !== this.s.job) return;
+    if (this.view === 'progress' && entry) this.updateRow(entry);
+    if (this._summaryQueued) return;
+    this._summaryQueued = true;
+    const flush = () => {
+      this._summaryQueued = false;
+      this.updateFab();
+      if (this.view === 'progress' && this.s.job === job) {
+        this.renderProgressHead();
+        if (!entry) this.renderProgressFoot();
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
+    else setTimeout(flush, 16);
+  }
+
+  renderProgressHead() {
+    const job = this.s.job;
+    const c = job.counts();
+    const done = c.total - c.pending - c.running;
+    this.progressBar.style.width = `${c.total ? Math.round((done / c.total) * 100) : 100}%`;
+    const parts = [`共 ${c.total} 个文件`];
+    for (const key of ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired', 'pending']) {
+      if (c[key]) parts.push(`${STATUS_LABELS[key]} ${c[key]}`);
+    }
+    if (job.dirs.length) parts.push(`空目录 ${job.dirs.filter((d) => d.status === 'success').length}/${job.dirs.length}`);
+    this.progressSummary.replaceChildren(...parts.map((p) => h('span', {}, p)));
+    const stateText = {
+      idle: '准备中…',
+      running: job.cancelRequested ? '正在取消…' : `进行中（${done}/${c.total}）`,
+      done: '已完成。刷新 115 页面即可看到导入的文件。',
+      cancelled: '已取消，可点“继续”接着处理剩余文件。',
+      paused: `已暂停：${job.error}`,
+      error: `出错停止：${job.error}`,
+    }[job.state] || job.state;
+    this.progressState.className = job.state === 'paused' || job.state === 'error' ? 'warn' : 'note';
+    this.progressState.textContent = stateText;
+  }
+
+  renderProgressFoot() {
+    const job = this.s.job;
+    if (!job) return;
+    const c = job.counts();
+    const buttons = [];
+    if (job.state === 'running') {
+      buttons.push(btn('取消', () => job.cancel()));
+    } else {
+      if (c.pending || c.auth_expired) buttons.push(btn('继续', () => this.runJob('resume'), 'primary'));
+      if (c.failed || c.share_offline || c.auth_expired) buttons.push(btn('重试失败项', () => this.runJob('retry')));
+      buttons.push(btn('新的导入', () => {
+        this._reset();
+        this.updateFab();
+        this.showInput();
+      }));
+      buttons.push(btn('关闭', () => this.close()));
+    }
+    this.footEl.replaceChildren(...buttons);
+    this.renderProgressHead();
+  }
+
+  updateFab() {
+    const job = this.s.job;
+    if (job && job.state === 'running') {
+      const c = job.counts();
+      this.fab.textContent = `秒传中 ${c.total - c.pending - c.running}/${c.total}`;
+    } else if (job && job.state === 'paused') {
+      this.fab.textContent = '秒传已暂停';
+    } else {
+      this.fab.textContent = '秒传导入';
+    }
+  }
+
+  // ── 设置 ───────────────────────────────────────────────────────────────
+
+  showSettings() {
+    const back = this.view === 'settings' ? 'input' : this.view;
+    const relay = h('input', { class: 'text', type: 'text', placeholder: '留空 = 不使用默认 Relay' });
+    relay.value = this.settings.get('relayUrl', '') || '';
+    const interval = h('input', { class: 'text', type: 'number', min: '0', step: '100' });
+    interval.value = String(this.intervalMs());
+    const errorEl = h('div', { class: 'error' });
+    const save = () => {
+      let base = '';
+      if (relay.value.trim()) {
+        try {
+          base = normalizeRelayBase(relay.value);
+        } catch (e) {
+          errorEl.textContent = e.message;
+          return;
+        }
+      }
+      const ms = Number(interval.value);
+      if (!Number.isFinite(ms) || ms < 0 || ms > 600000) {
+        errorEl.textContent = '文件间隔必须是 0 ~ 600000 之间的毫秒数';
+        return;
+      }
+      this.settings.set('relayUrl', base);
+      this.settings.set('intervalMs', Math.round(ms));
+      this.view = back;
+      this.render();
+    };
+    this.setView('settings', '设置', [
+      h('label', { class: 'field' }, h('span', {}, '默认 Relay 地址（dc115:// 链接没有 ?r= 时使用）'), relay),
+      h('label', { class: 'field' }, h('span', {}, '文件间隔（毫秒，默认 500）'), interval),
+      errorEl,
+      h('div', { class: 'note' }, '设置保存在油猴脚本存储里（GM_setValue），不会上传。'),
+    ], [btn('返回', () => {
+      this.view = back;
+      this.render();
+    }), btn('保存', save, 'primary')]);
+  }
+}
+
+module.exports = { App, linkErrorText, h };

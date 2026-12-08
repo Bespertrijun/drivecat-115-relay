@@ -1,0 +1,11 @@
+.git
+data
+clients
+testdata
+*.db
+*.db-wal
+*.db-shm
+web/test
+**/*_test.go
+README.md
+PROTOCOL.md

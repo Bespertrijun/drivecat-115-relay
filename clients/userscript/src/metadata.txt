@@ -1,0 +1,24 @@
+// ==UserScript==
+// @name         dc115 秒传导入（115 网页版）
+// @namespace    dc115-rapid
+// @version      0.1.0
+// @description  在 115 网页上接收 dc115-v1 分享链接，用自己的 115 账号秒传到当前目录（无需安装 DriveCat）
+// @author       Bespertrijun
+// @license      Apache-2.0
+// @homepageURL  https://github.com/Bespertrijun/drivecat-115-relay
+// @supportURL   https://github.com/Bespertrijun/drivecat-115-relay/issues
+// @updateURL    https://raw.githubusercontent.com/Bespertrijun/drivecat-115-relay/main/clients/userscript/dist/dc115-rapid.user.js
+// @downloadURL  https://raw.githubusercontent.com/Bespertrijun/drivecat-115-relay/main/clients/userscript/dist/dc115-rapid.user.js
+// @match        https://115.com/*
+// @noframes
+// @run-at       document-start
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      115.com
+// @connect      proapi.115.com
+// @connect      webapi.115.com
+// @connect      uplb.115.com
+// @connect      *
+// ==/UserScript==

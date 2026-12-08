@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>DriveCat 秒传分享</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.mjs"></script>
+</head>
+<body>
+<main class="wrap">
+  <header class="top">
+    <h1>DriveCat 秒传分享</h1>
+    <span class="proto">dc115-v1</span>
+  </header>
+
+  <noscript><p class="alert">需要启用 JavaScript 才能查看分享内容。</p></noscript>
+  <p id="status" class="status" role="status" aria-live="polite">正在加载…</p>
+  <p id="error" class="alert" role="alert" hidden></p>
+
+  <section id="landing" class="card" hidden>
+    <h2>打开分享链接</h2>
+    <form id="landing-form" class="row">
+      <input id="landing-input" type="text" autocomplete="off" spellcheck="false"
+             placeholder="粘贴分享链接：https://…/s/…#k=… 或 dc115://…" aria-label="分享链接">
+      <button type="submit" class="primary">打开</button>
+    </form>
+    <p id="landing-error" class="field-error" hidden></p>
+  </section>
+
+  <section id="pwd-card" class="card" hidden>
+    <h2>此分享需要提取码</h2>
+    <form id="pwd-form" class="row">
+      <input id="pwd-input" type="password" autocomplete="off" spellcheck="false" placeholder="提取码" aria-label="提取码">
+      <button type="submit" class="primary">确定</button>
+    </form>
+    <p id="pwd-error" class="field-error" hidden></p>
+  </section>
+
+  <section id="share-card" class="card" hidden>
+    <div class="share-head">
+      <h2 id="share-title"></h2>
+      <span id="online" class="badge"></span>
+    </div>
+    <dl class="facts">
+      <div><dt>文件数</dt><dd id="file-count"></dd></div>
+      <div><dt>总大小</dt><dd id="total-size"></dd></div>
+      <div><dt>创建时间</dt><dd id="created-at"></dd></div>
+      <div><dt>有效期至</dt><dd id="expire-at"></dd></div>
+    </dl>
+    <p id="offline-hint" class="hint" hidden>分享方当前离线：仅 115 已存在的文件可以直接秒传，其余文件需等分享方上线后再试。</p>
+    <div class="actions">
+      <button id="copy-link" type="button">复制分享链接</button>
+      <a id="open-115" class="button primary" href="#" target="_blank" rel="noopener noreferrer">用油猴脚本存到 115</a>
+    </div>
+    <p id="copy-hint" class="hint" hidden></p>
+    <input id="link-box" class="link-box" type="text" readonly hidden aria-label="分享链接">
+    <p class="hint">「用油猴脚本存到 115」需要先安装 DriveCat 115 油猴脚本并登录 115 网页版。分享链接可导入 DriveCat 秒传分享插件。<span id="pwd-note" hidden>提取码不会随链接传递，需在对方页面再次输入。</span></p>
+  </section>
+
+  <section id="tree-card" class="card" hidden>
+    <div class="tree-head">
+      <h2>文件列表</h2>
+      <div class="tree-tools">
+        <button id="expand-all" type="button" class="link">全部展开</button>
+        <button id="collapse-all" type="button" class="link">全部折叠</button>
+      </div>
+    </div>
+    <ul id="tree" class="tree"></ul>
+  </section>
+
+  <footer class="foot">文件清单在浏览器本地解密；链接中 # 之后的密钥和提取码不会发送给服务器。</footer>
+</main>
+</body>
+</html>

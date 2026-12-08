@@ -1,0 +1,23 @@
+# local database and SQLite side files
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# build output
+/relay
+/bin/
+/dist/
+
+# editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 依赖 DriveCat 源码的夹具生成脚本，只留在本地
+clients/userscript/test/fixtures/gen_*.py

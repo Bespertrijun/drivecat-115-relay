@@ -1,0 +1,394 @@
+'use strict';
+// 界面流程（极简 DOM）：#dc115 链接自动打开 → 解密清单 → 勾选 → 导入 → 进度；提取码；缺 Relay；设置。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const nodeCrypto = require('node:crypto');
+
+const { createDocument, findAll, button } = require('./helpers/minidom');
+const { Fake115, FakeRelay, router, IDENTITY_ECC, sha1 } = require('./helpers/fakes');
+const { Api115 } = require('../src/api115');
+const { deriveKeys } = require('../src/dc115');
+const { b64uEncode, b64Encode } = require('../src/bytes');
+const { App } = require('../src/ui');
+
+const RAW_K = Uint8Array.from({ length: 16 }, (_, i) => 200 - i);
+const KEY = b64uEncode(RAW_K);
+const SHARE_ID = 'Zz9yX8wV7uT6';
+const BASE = 'https://relay.test';
+const EVIL = '<img src=x onerror=alert(1)>.mkv';
+
+function encryptManifest(encKey, manifest) {
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(manifest)));
+  const nonce = nodeCrypto.randomBytes(12);
+  const c = nodeCrypto.createCipheriv('aes-256-gcm', Buffer.from(encKey), nonce);
+  c.setAAD(Buffer.from('dc115-manifest-v1'));
+  return b64Encode(new Uint8Array(Buffer.concat([Buffer.from([1]), nonce, c.update(gz), c.final(), c.getAuthTag()])));
+}
+
+async function until(pred, ms = 3000) {
+  const t0 = Date.now();
+  while (!pred()) {
+    if (Date.now() - t0 > ms) throw new Error('timeout waiting for UI');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+const items = [
+  { id: '1', path: 'Show/E01.mkv', size: 1000, sha1: sha1('u1'), preid: '' },
+  { id: '2', path: 'Show/E02.mkv', size: 9000000, sha1: sha1('u2'), preid: '' },
+  { id: '3', path: EVIL, size: 5, sha1: sha1('u3'), preid: '' },
+];
+
+/** 包一层传输：hold(pred) 让下一个匹配的请求停住，直到返回的 release() 被调用。 */
+function gated(request) {
+  const gates = [];
+  const wrapped = async (req) => {
+    const i = gates.findIndex((g) => g.match(req));
+    if (i >= 0) {
+      const [g] = gates.splice(i, 1);
+      g.hit = true;
+      await g.promise;
+    }
+    return request(req);
+  };
+  const hold = (match) => {
+    const g = { match, hit: false };
+    g.promise = new Promise((r) => { g.release = r; });
+    gates.push(g);
+    return g;
+  };
+  return { wrapped, hold };
+}
+
+async function setup({ pwd = '', relayInLink = true, store = {}, manifest: customManifest = null, cid = '0' } = {}) {
+  globalThis.document = createDocument();
+  const keys = await deriveKeys(RAW_K, pwd);
+  const manifest = customManifest || { v: 1, title: '测试分享', created_at: 1, items, empty_dirs: [] };
+  const fake = new Fake115();
+  const relay = new FakeRelay({
+    base: BASE, shareId: SHARE_ID, authToken: keys.authToken, macKey: keys.macKey, now: () => Date.now(),
+    encryptedManifest: encryptManifest(keys.encKey, manifest), hasPwd: !!pwd,
+  });
+  const { request: base, log } = router(fake, relay);
+  const gate = gated(base);
+  const request = gate.wrapped;
+  const settings = { intervalMs: 0, ...store };
+  const app = new App({
+    request,
+    settings: { get: (k, d) => (k in settings ? settings[k] : d), set: (k, v) => { settings[k] = v; } },
+    getCurrentCid: () => cid,
+    api: new Api115({ request, eccFactory: IDENTITY_ECC }),
+  });
+  app.mount();
+  const link = relayInLink ? `${BASE}/s/${SHARE_ID}#k=${KEY}` : `dc115://${SHARE_ID}#${KEY}`;
+  return { app, fake, relay, keys, settings, link, root: app.host, log, hold: gate.hold };
+}
+
+const LEGACY = `115://legacy/b.mkv|100|${'A'.repeat(40)}`;
+
+test.after(async () => {
+  await new Promise((r) => setTimeout(r, 100)); // 让排队中的界面刷新先跑完
+  delete globalThis.document;
+});
+
+test('ui source never uses HTML-string sinks', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'ui.js'), 'utf8');
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(code, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+});
+
+test('hash link → select → import → progress (web link, no password)', async () => {
+  const t = await setup();
+  const rangeSha = sha1('range');
+  t.fake.behave(items[1].sha1, { mode: 'challenge', range: [4096, 8191], expect: rangeSha });
+  t.fake.behave(items[2].sha1, { mode: 'missing' });
+  t.relay.always('2', { sha1: rangeSha });
+
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'select');
+  assert.equal(t.app.overlay.hidden, false);
+  const body = t.app.bodyEl;
+  assert.match(body.textContent, /测试分享/);
+  assert.match(body.textContent, /relay\.test/);
+  assert.match(body.textContent, /分享方在线/);
+  // 不可信文件名原样作为文本出现
+  assert.ok(findAll(body, (n) => n.className === 'name' && n.textContent === EVIL).length === 1);
+  assert.match(t.app.summaryEl.textContent, /已选 3 个文件/);
+
+  // 取消勾选 E01 再勾回来，验证三态
+  const rows = findAll(body, (n) => n.className === 'row');
+  const e01 = rows.find((r) => r.textContent.includes('E01.mkv'));
+  const cb = findAll(e01, (n) => n.tagName === 'INPUT')[0];
+  cb.checked = false;
+  cb.dispatch('change');
+  assert.match(t.app.summaryEl.textContent, /已选 2 个文件/);
+  const showCb = findAll(rows.find((r) => r.textContent.startsWith('▾Show/')), (n) => n.tagName === 'INPUT')[0];
+  assert.equal(showCb.indeterminate, true);
+  showCb.checked = true;
+  showCb.dispatch('change');
+  assert.match(t.app.summaryEl.textContent, /已选 3 个文件/);
+
+  button(t.app.footEl, '开始导入').click();
+  assert.equal(t.app.view, 'progress');
+  await until(() => t.app.s.job.state === 'done');
+  await new Promise((r) => setTimeout(r, 40));
+  const badges = findAll(t.app.bodyEl, (n) => n.className.startsWith('badge')).map((b) => b.textContent);
+  assert.deepEqual(badges, ['成功', '成功', '115 无此文件']);
+  assert.match(t.app.bodyEl.textContent, /已完成/);
+  assert.equal(t.app.fab.textContent, '秒传导入');
+  assert.throws(() => button(t.app.footEl, '重试失败项'));
+  assert.ok(button(t.app.footEl, '新的导入'));
+  assert.equal(t.relay.challenges.length, 1);
+  assert.ok(t.fake.findPath('Show/E02.mkv'));
+});
+
+test('password flow: wrong password then right password', async () => {
+  const t = await setup({ pwd: 'Ab1234' });
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'password');
+  const input = () => findAll(t.app.bodyEl, (n) => n.tagName === 'INPUT')[0];
+  input().value = 'nope';
+  button(t.app.footEl, '确定').click();
+  await until(() => t.app.view === 'password' && /提取码错误/.test(t.app.bodyEl.textContent));
+  // §2：全角空格是提取码的一部分，不会被去掉
+  input().value = '　Ab1234';
+  button(t.app.footEl, '确定').click();
+  await until(() => t.app.view === 'password' && /提取码错误/.test(t.app.bodyEl.textContent));
+  input().value = '  Ab1234 ';
+  button(t.app.footEl, '确定').click();
+  await until(() => t.app.view === 'select');
+  assert.match(t.app.summaryEl.textContent, /已选 3 个文件/);
+});
+
+test('a manifest that fails §3.1 validation is refused with a readable error', async () => {
+  // 解密成功但清单不合法：回到输入页并显示中文原因，不进入勾选 / 导入
+  const conflict = { v: 1, title: '坏清单', created_at: 1, items: [...items, { ...items[0], id: '4', path: 'Show/E01.mkv/x.mkv' }] };
+  const t = await setup({ manifest: conflict });
+  await t.app.open({ text: t.link, auto: true });
+  await until(() => t.app.view === 'input');
+  assert.match(t.app.bodyEl.textContent, /清单不合法：路径冲突/);
+  assert.equal(t.app.s.manifest, null);
+
+  const nullPreid = { v: 1, title: '坏清单', created_at: 1, items: [{ ...items[0], preid: null }] };
+  const t2 = await setup({ pwd: 'Ab1234', manifest: nullPreid });
+  await t2.app.open({ text: t2.link, auto: true });
+  assert.equal(t2.app.view, 'password');
+  findAll(t2.app.bodyEl, (n) => n.tagName === 'INPUT')[0].value = 'Ab1234';
+  button(t2.app.footEl, '确定').click();
+  await until(() => t2.app.view === 'input');
+  assert.match(t2.app.bodyEl.textContent, /清单不合法：items\[0\]\.preid/);
+  assert.equal(t2.app.s.manifest, null);
+});
+
+test('dc115 link without relay asks for one; default relay from settings is used', async () => {
+  const t = await setup({ relayInLink: false });
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'input');
+  assert.match(t.app.bodyEl.textContent, /没有附带 Relay/);
+  const relayInput = findAll(t.app.bodyEl, (n) => n.tagName === 'INPUT')[0];
+  relayInput.value = `${BASE}/`;
+  relayInput.dispatch('input');
+  button(t.app.footEl, '解析').click();
+  await until(() => t.app.view === 'select');
+
+  const t2 = await setup({ relayInLink: false, store: { relayUrl: BASE } });
+  await t2.app.open({ text: t2.link, auto: true });
+  assert.equal(t2.app.view, 'select');
+});
+
+test('bad links and settings validation', async () => {
+  const t = await setup();
+  await t.app.open({ text: `${BASE}/s/${SHARE_ID}`, auto: true });
+  assert.equal(t.app.view, 'input');
+  assert.match(t.app.bodyEl.textContent, /链接不完整/);
+
+  t.app.open({ view: 'settings' });
+  assert.equal(t.app.view, 'settings');
+  const [relay, interval] = findAll(t.app.bodyEl, (n) => n.tagName === 'INPUT');
+  relay.value = 'https://relay.example.com/path';
+  button(t.app.footEl, '保存').click();
+  assert.match(t.app.bodyEl.textContent, /只能包含/);
+  relay.value = 'https://Relay.Example.com:8443/';
+  interval.value = '800';
+  button(t.app.footEl, '保存').click();
+  assert.equal(t.settings.relayUrl, 'https://relay.example.com:8443');
+  assert.equal(t.settings.intervalMs, 800);
+  assert.equal(t.app.view, 'input');
+});
+
+test('legacy lines go straight to selection without a relay', async () => {
+  const t = await setup();
+  await t.app.open({ text: `115://a/b.mkv|100|${'A'.repeat(40)}`, auto: true });
+  assert.equal(t.app.view, 'select');
+  assert.match(t.app.bodyEl.textContent, /旧格式/);
+  button(t.app.footEl, '开始导入').click();
+  await until(() => t.app.s.job.state === 'done');
+  assert.equal(t.app.s.job.files[0].status, 'success');
+  assert.equal(t.relay.calls.length, 0);
+  await new Promise((r) => setTimeout(r, 40));
+});
+
+test('#dc115= link from a web page: relay host is confirmed before any request', async () => {
+  const t = await setup();
+  await t.app.open({ text: t.link, auto: true, fromHash: true });
+  assert.equal(t.app.view, 'confirm');
+  assert.match(t.app.bodyEl.textContent, /来自网页的分享链接，将连接 Relay：relay\.test，是否继续？/);
+  assert.equal(t.log.length, 0);
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'select');
+  assert.ok(t.log.length > 0);
+
+  // 取消：回到输入页，链接留在输入框里，不发任何请求
+  const t2 = await setup();
+  await t2.app.open({ text: t2.link, auto: true, fromHash: true });
+  button(t2.app.footEl, '取消').click();
+  assert.equal(t2.app.view, 'input');
+  assert.equal(findAll(t2.app.bodyEl, (n) => n.tagName === 'TEXTAREA')[0].value, t2.link);
+  assert.equal(t2.log.length, 0);
+  // 关掉对话框再打开：确认被放弃，不会自动连接
+  await t2.app.open({ text: t2.link, auto: true, fromHash: true });
+  t2.app.close();
+  t2.app.open();
+  assert.equal(t2.app.view, 'input');
+  assert.equal(t2.log.length, 0);
+
+  // 不会发请求的链接（旧格式）不需要确认
+  const t3 = await setup();
+  await t3.app.open({ text: LEGACY, auto: true, fromHash: true });
+  assert.equal(t3.app.view, 'select');
+  assert.equal(t3.log.length, 0);
+  // dc115:// 没带 Relay 时用设置里的默认 Relay，同样先确认
+  const t4 = await setup({ relayInLink: false, store: { relayUrl: 'https://my.relay:8443' } });
+  await t4.app.open({ text: t4.link, auto: true, fromHash: true });
+  assert.match(t4.app.bodyEl.textContent, /将连接 Relay：my\.relay:8443/);
+  assert.equal(t4.log.length, 0);
+});
+
+test('a new link does not silently drop an unfinished job', async () => {
+  const t = await setup();
+  t.fake.behave(items[1].sha1, { mode: 'challenge', range: [4096, 8191], expect: sha1('x') });
+  t.relay.always('2', { status: 503, error: 'share_offline' });
+  await t.app.open({ text: t.link, auto: true });
+  button(t.app.footEl, '开始导入').click();
+  await until(() => t.app.s.job.state === 'done');
+  const job = t.app.s.job;
+  assert.equal(job.unfinishedCount(), 1);
+
+  await t.app.open({ text: LEGACY, auto: true, fromHash: true });
+  assert.equal(t.app.view, 'confirm');
+  assert.match(t.app.bodyEl.textContent, /还有 1 项没有完成/);
+  button(t.app.footEl, '保留当前任务').click();
+  assert.equal(t.app.view, 'progress');
+  assert.equal(t.app.s.job, job);
+
+  await t.app.open({ text: LEGACY, auto: true, fromHash: true });
+  button(t.app.footEl, '放弃并打开新链接').click();
+  await until(() => t.app.view === 'select');
+  assert.equal(t.app.s.job, null);
+  assert.equal(t.app.s.legacy, true);
+
+  // 全部完成的任务直接替换
+  const t2 = await setup();
+  await t2.app.open({ text: LEGACY, auto: true });
+  button(t2.app.footEl, '开始导入').click();
+  await until(() => t2.app.s.job.state === 'done');
+  await t2.app.open({ text: t2.link, auto: true });
+  assert.equal(t2.app.view, 'select');
+  assert.equal(t2.app.s.legacy, false);
+  await new Promise((r) => setTimeout(r, 40));
+});
+
+test('a stale meta() / getShare() continuation cannot overwrite the newer link', async () => {
+  const t = await setup();
+  const meta = t.hold((req) => req.url.endsWith('/meta'));
+  const first = t.app.open({ text: t.link, auto: true });
+  await until(() => meta.hit);
+  await t.app.open({ text: LEGACY, auto: true }); // 用户在等待中换了链接
+  assert.equal(t.app.view, 'select');
+  meta.release();
+  await first;
+  assert.equal(t.app.view, 'select');
+  assert.equal(t.app.s.legacy, true);
+  assert.equal(t.app.s.link, null);
+  assert.equal(t.app.s.meta, null);
+
+  const t2 = await setup();
+  const share = t2.hold((req) => req.url.endsWith(`/v1/shares/${SHARE_ID}`));
+  const second = t2.app.open({ text: t2.link, auto: true });
+  await until(() => share.hit);
+  await t2.app.open({ text: LEGACY, auto: true });
+  share.release();
+  await second;
+  assert.equal(t2.app.s.legacy, true);
+  assert.equal(t2.app.s.keys, null);
+  assert.equal(t2.app.s.manifest.items[0].path, 'legacy/b.mkv');
+
+  // 同一个状态里重新解析（关掉再打开、点“解析”）也会让上一次的结果作废
+  const t3 = await setup();
+  const meta3 = t3.hold((req) => req.url.endsWith('/meta'));
+  const third = t3.app.open({ text: t3.link, auto: true });
+  await until(() => meta3.hit);
+  t3.app.s.inputText = LEGACY;
+  await t3.app.parse();
+  meta3.release();
+  await third;
+  assert.equal(t3.app.s.legacy, true);
+  assert.equal(t3.app.s.meta, null);
+});
+
+test('import into a non-root cid only starts after the folder is confirmed to exist', async () => {
+  const t = await setup({ cid: '999' });
+  t.fake.missingCidListsRoot = true; // 115 对不存在的 cid 返回根目录
+  await t.app.open({ text: t.link, auto: true });
+  await until(() => /无法读取/.test(t.app.bodyEl.textContent));
+  await t.app.startJob('999');
+  assert.equal(t.app.s.job, null);
+  assert.equal(t.app.view, 'select');
+  assert.match(t.app.bodyEl.textContent, /无法确认目标目录 cid=999：目录 999 不存在/);
+
+  // 换成真实存在的目录：直接点“开始导入”也会先确认，再开始
+  const target = t.fake.addDir('0', 'Target');
+  const cidInput = findAll(t.app.bodyEl, (n) => n.tagName === 'INPUT' && n.attrs.inputmode === 'numeric')[0];
+  cidInput.value = target;
+  button(t.app.footEl, '开始导入').click();
+  await until(() => t.app.s.job && t.app.s.job.state === 'done');
+  assert.equal(t.app.s.job.targetCid, target);
+  assert.ok(t.fake.findPath('Target/Show/E01.mkv'));
+  await new Promise((r) => setTimeout(r, 40));
+});
+
+test('beforeunload warns only while a job is running', async () => {
+  const t = await setup();
+  const ev = () => ({ prevented: false, returnValue: undefined, preventDefault() { this.prevented = true; } });
+  await t.app.open({ text: LEGACY, auto: true });
+  const idle = ev();
+  assert.equal(t.app.onBeforeUnload(idle), undefined);
+  assert.equal(idle.prevented, false);
+  const init = t.hold((req) => req.url.includes('initupload'));
+  button(t.app.footEl, '开始导入').click();
+  await until(() => init.hit);
+  const busy = ev();
+  assert.match(t.app.onBeforeUnload(busy), /任务正在进行/);
+  assert.equal(busy.prevented, true);
+  assert.ok(busy.returnValue);
+  init.release();
+  await until(() => t.app.s.job.state === 'done');
+  const after = ev();
+  t.app.onBeforeUnload(after);
+  assert.equal(after.prevented, false);
+  await new Promise((r) => setTimeout(r, 40));
+});
+
+test('deep tree renders without recursion limits', async () => {
+  const deep = `${Array.from({ length: 31 }, (_, i) => `d${i}`).join('/')}/f.mkv`;
+  const t = await setup({ manifest: { v: 1, title: '', created_at: 1, items: [{ ...items[0], path: deep }] } });
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'select');
+  const rows = findAll(t.app.bodyEl, (n) => n.className === 'row');
+  assert.equal(rows.length, 32); // 31 层目录 + 文件，全部展开
+  assert.ok(rows.at(-1).textContent.includes('f.mkv'));
+  assert.equal(rows.at(-1).attrs.style, `padding-left:${8 + 31 * 18}px`);
+});

@@ -1,0 +1,3177 @@
+// ==UserScript==
+// @name         dc115 秒传导入（115 网页版）
+// @namespace    dc115-rapid
+// @version      0.1.0
+// @description  在 115 网页上接收 dc115-v1 分享链接，用自己的 115 账号秒传到当前目录（无需安装 DriveCat）
+// @author       Bespertrijun
+// @license      Apache-2.0
+// @homepageURL  https://github.com/Bespertrijun/drivecat-115-relay
+// @supportURL   https://github.com/Bespertrijun/drivecat-115-relay/issues
+// @updateURL    https://raw.githubusercontent.com/Bespertrijun/drivecat-115-relay/main/clients/userscript/dist/dc115-rapid.user.js
+// @downloadURL  https://raw.githubusercontent.com/Bespertrijun/drivecat-115-relay/main/clients/userscript/dist/dc115-rapid.user.js
+// @match        https://115.com/*
+// @noframes
+// @run-at       document-start
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      115.com
+// @connect      proapi.115.com
+// @connect      webapi.115.com
+// @connect      uplb.115.com
+// @connect      *
+// ==/UserScript==
+
+/* 由 build.mjs 从 src/ 生成，请勿直接编辑。 */
+(function () {
+'use strict';
+var __defs = {
+"aes": function (module, exports, require) {
+'use strict';
+// AES-128 + CBC，不做任何填充（调用方负责补齐 16 字节）。
+// WebCrypto 的 AES-CBC 强制 PKCS#7，而 115 用零填充、响应也不带填充，所以这里用纯 JS 实现。
+
+const SBOX = new Uint8Array(256);
+const INV_SBOX = new Uint8Array(256);
+
+(function buildSbox() {
+  const rotl8 = (x, s) => ((x << s) | (x >>> (8 - s))) & 0xff;
+  let p = 1;
+  let q = 1;
+  do {
+    // p *= 3, q /= 3（GF(2^8)），q 即 p 的乘法逆元
+    p = (p ^ ((p << 1) & 0xff) ^ (p & 0x80 ? 0x1b : 0)) & 0xff;
+    q ^= q << 1;
+    q ^= q << 2;
+    q ^= q << 4;
+    q &= 0xff;
+    if (q & 0x80) q ^= 0x09;
+    SBOX[p] = (q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4) ^ 0x63) & 0xff;
+  } while (p !== 1);
+  SBOX[0] = 0x63;
+  for (let i = 0; i < 256; i++) INV_SBOX[SBOX[i]] = i;
+})();
+
+function xtime(b) {
+  return ((b << 1) ^ (b & 0x80 ? 0x1b : 0)) & 0xff;
+}
+
+function gmul(a, b) {
+  let r = 0;
+  while (b) {
+    if (b & 1) r ^= a;
+    a = xtime(a);
+    b >>= 1;
+  }
+  return r;
+}
+
+function expandKey(key) {
+  if (key.length !== 16) throw new Error('AES-128 key must be 16 bytes');
+  const w = new Uint8Array(176);
+  w.set(key);
+  let rcon = 1;
+  for (let i = 16; i < 176; i += 4) {
+    let t0 = w[i - 4];
+    let t1 = w[i - 3];
+    let t2 = w[i - 2];
+    let t3 = w[i - 1];
+    if (i % 16 === 0) {
+      const tmp = t0;
+      t0 = SBOX[t1] ^ rcon;
+      t1 = SBOX[t2];
+      t2 = SBOX[t3];
+      t3 = SBOX[tmp];
+      rcon = xtime(rcon);
+    }
+    w[i] = w[i - 16] ^ t0;
+    w[i + 1] = w[i - 15] ^ t1;
+    w[i + 2] = w[i - 14] ^ t2;
+    w[i + 3] = w[i - 13] ^ t3;
+  }
+  return w;
+}
+
+function addRoundKey(s, w, round) {
+  const off = round * 16;
+  for (let i = 0; i < 16; i++) s[i] ^= w[off + i];
+}
+
+function encryptBlock(s, w) {
+  addRoundKey(s, w, 0);
+  const t = new Uint8Array(16);
+  for (let round = 1; round <= 10; round++) {
+    // SubBytes + ShiftRows（state 按列存放：s[r + 4c]）
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) t[r + 4 * c] = SBOX[s[r + 4 * ((c + r) & 3)]];
+    }
+    if (round !== 10) {
+      for (let c = 0; c < 4; c++) {
+        const a0 = t[4 * c];
+        const a1 = t[4 * c + 1];
+        const a2 = t[4 * c + 2];
+        const a3 = t[4 * c + 3];
+        s[4 * c] = xtime(a0) ^ xtime(a1) ^ a1 ^ a2 ^ a3;
+        s[4 * c + 1] = a0 ^ xtime(a1) ^ xtime(a2) ^ a2 ^ a3;
+        s[4 * c + 2] = a0 ^ a1 ^ xtime(a2) ^ xtime(a3) ^ a3;
+        s[4 * c + 3] = xtime(a0) ^ a0 ^ a1 ^ a2 ^ xtime(a3);
+      }
+    } else {
+      s.set(t);
+    }
+    addRoundKey(s, w, round);
+  }
+}
+
+function decryptBlock(s, w) {
+  addRoundKey(s, w, 10);
+  const t = new Uint8Array(16);
+  for (let round = 9; round >= 0; round--) {
+    // InvShiftRows + InvSubBytes
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) t[r + 4 * ((c + r) & 3)] = INV_SBOX[s[r + 4 * c]];
+    }
+    s.set(t);
+    addRoundKey(s, w, round);
+    if (round !== 0) {
+      for (let c = 0; c < 4; c++) {
+        const a0 = s[4 * c];
+        const a1 = s[4 * c + 1];
+        const a2 = s[4 * c + 2];
+        const a3 = s[4 * c + 3];
+        s[4 * c] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
+        s[4 * c + 1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
+        s[4 * c + 2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
+        s[4 * c + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
+      }
+    }
+  }
+}
+
+function checkArgs(iv, data) {
+  if (iv.length !== 16) throw new Error('AES-CBC iv must be 16 bytes');
+  if (data.length % 16 !== 0) throw new Error('AES-CBC data length must be a multiple of 16');
+}
+
+/** AES-128-CBC 加密，data 必须已是 16 的倍数（不填充）。 */
+function aesCbcEncrypt(key, iv, data) {
+  checkArgs(iv, data);
+  const w = expandKey(key);
+  const out = new Uint8Array(data.length);
+  const block = new Uint8Array(16);
+  let prev = iv;
+  for (let off = 0; off < data.length; off += 16) {
+    for (let i = 0; i < 16; i++) block[i] = data[off + i] ^ prev[i];
+    encryptBlock(block, w);
+    out.set(block, off);
+    prev = out.subarray(off, off + 16);
+  }
+  return out;
+}
+
+/** AES-128-CBC 解密，不去填充。 */
+function aesCbcDecrypt(key, iv, data) {
+  checkArgs(iv, data);
+  const w = expandKey(key);
+  const out = new Uint8Array(data.length);
+  const block = new Uint8Array(16);
+  let prev = iv;
+  for (let off = 0; off < data.length; off += 16) {
+    block.set(data.subarray(off, off + 16));
+    decryptBlock(block, w);
+    for (let i = 0; i < 16; i++) out[off + i] = block[i] ^ prev[i];
+    prev = data.subarray(off, off + 16);
+  }
+  return out;
+}
+
+module.exports = { aesCbcEncrypt, aesCbcDecrypt, SBOX };
+},
+"api115": function (module, exports, require) {
+'use strict';
+// 115 网页 API，请求形状与 DriveCat 的 115 网盘实现逐项一致：
+//   login()          ← uploadinfo → user_id / userkey
+//   listDir()        ← 文件列表分页（含 sha）
+//   mkdir()          ← files/add（pid, cname）
+//   initUpload()     ← 上传签名 + token + initupload（k_ec + 加密表单 + 解密响应）
+// 传输层 request() 由调用方注入：油猴环境下是 GM_xmlhttpRequest（带浏览器 Cookie），测试里是假 115。
+
+const { utf8Encode, utf8Decode } = require('./bytes');
+const { md5Hex } = require('./md5');
+const { sha1Hex } = require('./digest');
+const { EccCipher } = require('./ecc115');
+
+const API_UPLOAD_INFO = 'https://proapi.115.com/app/uploadinfo';
+const API_FILE_LIST = 'https://webapi.115.com/files';
+const API_DIR_ADD = 'https://webapi.115.com/files/add';
+const API_UPLOAD_INIT = 'https://uplb.115.com/4.0/initupload.php';
+const APP_VERSION = '27.0.5.7';
+// DriveCat 的默认请求头（Cookie 由浏览器自动附带）
+const BASE_HEADERS = Object.freeze({
+  'User-Agent': 'Mozilla/5.0 115Browser/27.0.5.7',
+  Referer: 'https://115.com/',
+  Accept: 'application/json',
+});
+const LIST_PAGE_LIMIT = 1000;
+const MKDIR_EXISTS = 20004; // files/add：同名目录已存在
+const LIST_MAX_PAGES = 100;
+const TIMEOUT_MS = 60000;
+
+class AuthExpiredError extends Error {}
+
+class Api115Error extends Error {
+  /** kind: network | http | parse | list | state */
+  constructor(message, { kind = 'state', status = 0 } = {}) {
+    super(message);
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+/** Python urllib.parse.quote_plus：保留 [A-Za-z0-9_.~-]，空格 → +，其余按 UTF-8 %XX（大写）。 */
+function quotePlus(value) {
+  let out = '';
+  for (const b of utf8Encode(String(value))) {
+    if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)
+      || b === 0x2d || b === 0x2e || b === 0x5f || b === 0x7e) {
+      out += String.fromCharCode(b);
+    } else if (b === 0x20) {
+      out += '+';
+    } else {
+      out += `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
+    }
+  }
+  return out;
+}
+
+/** Python urllib.parse.urlencode（有序键值对）。 */
+function urlencode(pairs) {
+  return pairs.map(([k, v]) => `${quotePlus(k)}=${quotePlus(v)}`).join('&');
+}
+
+function extractSha1(f) {
+  if (typeof f.sha === 'string') {
+    const sha = f.sha.trim().toLowerCase();
+    if (sha) return sha;
+  }
+  return null;
+}
+
+/**
+ * 115 回显的 cid 是否就是请求的 cid。回显可能是字符串也可能是 JSON 数字；19 位的 cid 被
+ * JSON.parse 成数字后会丢精度，所以数字按同样的方式（Number）比较。
+ */
+function sameCid(echoed, wanted) {
+  if (typeof echoed === 'number') return echoed === Number(wanted);
+  return String(echoed) === String(wanted);
+}
+
+/** 115 错误码（errno / errNo / code / statuscode 任一，数字或字符串），没有返回 null。 */
+function errorCode(result) {
+  for (const key of ['errno', 'errNo', 'code', 'statuscode']) {
+    const n = Number(result[key]);
+    if (result[key] !== undefined && result[key] !== null && result[key] !== '' && Number.isInteger(n)) return n;
+  }
+  return null;
+}
+
+/** 列表条目 → 文件信息：没有 fid 的是目录（cid 是它自己的 id），文件的 cid 是父目录。 */
+function toEntry(f) {
+  const isDir = !Object.prototype.hasOwnProperty.call(f, 'fid');
+  return {
+    id: String(f.fid || f.cid),
+    name: typeof f.n === 'string' ? f.n : String(f.n ?? ''),
+    size: f.s ? Number(f.s) : 0,
+    isDir,
+    sha1: isDir ? null : extractSha1(f),
+    pickcode: isDir ? null : f.pc || null,
+  };
+}
+
+class Api115 {
+  /**
+   * @param {object} opts
+   * @param {Function} opts.request ({method,url,headers,body,responseType,timeout,anonymous}) => Promise<{status, body}>
+   * @param {Function} [opts.eccFactory] 测试时注入固定密钥的 EccCipher
+   * @param {Function} [opts.now] 毫秒时间戳
+   * @param {object} [opts.headers] 覆盖默认请求头
+   */
+  constructor({ request, eccFactory, now, headers } = {}) {
+    if (typeof request !== 'function') throw new Error('Api115 needs a request transport');
+    this.request = request;
+    this.eccFactory = eccFactory || (() => new EccCipher());
+    this.now = now || (() => Date.now());
+    this.headers = { ...BASE_HEADERS, ...(headers || {}) };
+    this.userId = null;
+    this.userkey = null;
+    this._ecc = null;
+  }
+
+  get ecc() {
+    if (!this._ecc) this._ecc = this.eccFactory();
+    return this._ecc;
+  }
+
+  async _send(opts) {
+    let resp;
+    try {
+      resp = await this.request({
+        method: 'GET', timeout: TIMEOUT_MS, ...opts, headers: { ...this.headers, ...(opts.headers || {}) },
+      });
+    } catch (e) {
+      throw new Api115Error(`115 网络错误：${e && e.message ? e.message : e}`, { kind: 'network' });
+    }
+    if (!resp || resp.status < 200 || resp.status >= 300) {
+      const status = resp ? resp.status : 0;
+      throw new Api115Error(`115 接口返回 HTTP ${status}`, { kind: 'http', status });
+    }
+    return resp.body;
+  }
+
+  /** _request_json：115 的 Content-Type 不标准，手动解析；解析失败返回 {}。 */
+  async _json(opts) {
+    const text = await this._send({ ...opts, responseType: 'text' });
+    try {
+      const value = JSON.parse(text);
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  /** 校验登录态；凭证确定失效时抛 AuthExpiredError，响应无法解析时抛 Api115Error。 */
+  async login() {
+    const data = await this._json({ url: API_UPLOAD_INFO });
+    if (!Object.keys(data).length) {
+      throw new Api115Error('115 登录检查失败：uploadinfo 响应为空或无法解析', { kind: 'parse' });
+    }
+    const uid = data.user_id;
+    if (uid && !['', 'None', '0'].includes(String(uid))) {
+      this.userId = String(uid);
+      this.userkey = data.userkey ? String(data.userkey) : null;
+      return true;
+    }
+    this.userId = null;
+    this.userkey = null;
+    throw new AuthExpiredError('115 登录已失效，请在 115 网页重新登录后点“继续”');
+  }
+
+  /** @param {{force?: boolean}} [opts] force：不用缓存的 user_id / userkey，重新读一次（每次任务开始时用，防止换了账号） */
+  async ensureLogin({ force = false } = {}) {
+    if (force || !this.userId || !this.userkey) await this.login();
+    if (!this.userkey) throw new Api115Error('115 登录态不可用：uploadinfo 未返回 userkey');
+  }
+
+  /** 失败后复核凭证（DriveCat rapid_upload 的做法）：失效则抛 AuthExpiredError，其他错误忽略。 */
+  async recheckAuth() {
+    try {
+      await this.login();
+    } catch (e) {
+      if (e instanceof AuthExpiredError) throw e;
+    }
+  }
+
+  async calcSignature(fileId, target) {
+    const digester = await sha1Hex(this.userId + fileId + target + '0');
+    return (await sha1Hex(this.userkey + digester + '000000')).toUpperCase();
+  }
+
+  calcToken(fileId, fileSize, signKey, signValue, timestamp) {
+    return md5Hex(
+      'Qclm8MGWUv59TnrR0XPg' + fileId + String(fileSize) + signKey + signValue
+      + this.userId + String(timestamp) + md5Hex(this.userId) + APP_VERSION,
+    );
+  }
+
+  /**
+   * 单次 initupload（与 DriveCat 秒传时发出的一次 initupload 请求相同）。
+   * @returns {Promise<object>} 解密后的 JSON：status 2 成功 / 1 需真实上传 / 7 二次校验
+   */
+  async initUpload({ name, size, sha1, cid, signKey = '', signValue = '' }) {
+    await this.ensureLogin();
+    const fileId = String(sha1).toUpperCase();
+    const target = `U_1_${cid}`;
+    const signVal = String(signValue).toUpperCase();
+    const signature = await this.calcSignature(fileId, target);
+    const ecc = this.ecc;
+    const now = Math.floor(this.now() / 1000);
+    const form = [
+      ['appid', '0'],
+      ['appversion', APP_VERSION],
+      ['userid', this.userId],
+      ['filename', name],
+      ['filesize', String(size)],
+      ['fileid', fileId],
+      ['target', target],
+      ['sig', signature],
+      ['t', String(now)],
+      ['token', this.calcToken(fileId, size, signKey, signVal, now)],
+    ];
+    if (signKey && signVal) form.push(['sign_key', signKey], ['sign_val', signVal]);
+    const url = `${API_UPLOAD_INIT}?k_ec=${encodeURIComponent(ecc.encodeToken(now))}`;
+    const body = ecc.encode(utf8Encode(urlencode(form)));
+    const raw = await this._send({
+      method: 'POST',
+      url,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+      responseType: 'bytes',
+    });
+    try {
+      return JSON.parse(utf8Decode(ecc.decode(raw)));
+    } catch (e) {
+      throw new Api115Error(`115 秒传响应无法解析：${e.message}`, { kind: 'parse' });
+    }
+  }
+
+  async _listPage(cid, offset, limit, order, asc) {
+    const params = [
+      ['aid', '1'], ['cid', String(cid)], ['o', order], ['asc', asc],
+      ['offset', String(offset)], ['show_dir', '1'], ['limit', String(limit)],
+      ['snap', '0'], ['record_open_time', '1'], ['format', 'json'], ['fc_mix', '0'],
+    ];
+    const data = await this._json({ url: `${API_FILE_LIST}?${urlencode(params)}` });
+    if (!Object.keys(data).length) {
+      throw new Api115Error(`115 列举 cid=${cid} 响应无法解析`, { kind: 'list' });
+    }
+    if (Object.prototype.hasOwnProperty.call(data, 'state') && !data.state) {
+      throw new Api115Error(`115 列举 cid=${cid} 失败：${data.error || data.errNo || data.errno || ''}`, { kind: 'list' });
+    }
+    // 目录不存在（已删除 / cid 打错）时 115 可能直接返回根目录的列表：回显的 cid 不符必须报错，
+    // 否则会把根目录当成目标目录（沿用根目录里的同名文件夹、把文件误判为已存在）
+    if (data.cid !== undefined && data.cid !== null && !sameCid(data.cid, cid)) {
+      throw new Api115Error(`115 列举 cid=${cid} 返回的是另一个目录（cid=${data.cid}），目标目录可能不存在或已被删除`, { kind: 'list' });
+    }
+    if (data.offset !== undefined && data.offset !== null) {
+      const echoed = Number(data.offset);
+      if (!Number.isInteger(echoed) || echoed !== offset) {
+        throw new Api115Error(`115 列举 cid=${cid} offset 回显不符：请求 ${offset}，回显 ${data.offset}`, { kind: 'list' });
+      }
+    }
+    const raw = Array.isArray(data.data) ? data.data : [];
+    return { entries: raw.map(toEntry), count: parseInt(data.count || 0, 10) || 0 };
+  }
+
+  /** 列出目录下全部条目（自动翻页）。失败抛 Api115Error（不会把失败当成空目录）。 */
+  async listDir(cid) {
+    const all = [];
+    let offset = 0;
+    for (let page = 0; page < LIST_MAX_PAGES; page++) {
+      const { entries, count } = await this._listPage(cid, offset, LIST_PAGE_LIMIT, 'user_ptime', '0');
+      all.push(...entries);
+      if (entries.length < LIST_PAGE_LIMIT) return all;
+      offset += entries.length;
+      if (count > 0 && offset >= count) return all;
+    }
+    throw new Api115Error(`115 列举 cid=${cid} 超过 ${LIST_MAX_PAGES} 页上限`, { kind: 'list' });
+  }
+
+  /**
+   * files/add。网络错误 / 非 2xx 抛 Api115Error（kind network / http），不会当成「已存在」吞掉。
+   * @returns {Promise<{id: string|null, errno: number|null, error: string}>}
+   *   成功：{id}；115 拒绝：id 为 null，errno 为 115 错误码（20004 = 同名目录已存在），error 为 115 的说明。
+   */
+  async mkdir(pid, name) {
+    const result = await this._json({
+      method: 'POST',
+      url: API_DIR_ADD,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: urlencode([['pid', String(pid)], ['cname', name]]),
+    });
+    const id = result.error ? null : result.cid || result.file_id;
+    if (id) return { id: String(id), errno: null, error: '' };
+    const error = result.error ? String(result.error) : Object.keys(result).length ? '未返回目录 id' : '响应无法解析';
+    return { id: null, errno: errorCode(result), error };
+  }
+
+  /** 目录路径链（界面显示用，best-effort）：[{cid, name}]，不含根目录。 */
+  async folderPath(cid) {
+    if (String(cid) === '0') return [];
+    const params = [['aid', '1'], ['cid', String(cid)], ['offset', '0'], ['limit', '1'], ['show_dir', '1'], ['format', 'json']];
+    const data = await this._json({ url: `${API_FILE_LIST}?${urlencode(params)}` });
+    if (!Object.keys(data).length || (Object.prototype.hasOwnProperty.call(data, 'state') && !data.state)) {
+      throw new Api115Error(`无法读取目录 ${cid}：${data.error || '响应无法解析'}`, { kind: 'list' });
+    }
+    if (data.cid !== undefined && data.cid !== null && !sameCid(data.cid, cid)) {
+      throw new Api115Error(`目录 ${cid} 不存在`, { kind: 'list' });
+    }
+    return (Array.isArray(data.path) ? data.path : [])
+      .filter((p) => String(p.cid) !== '0')
+      .map((p) => ({ cid: String(p.cid), name: String(p.name || p.cid) }));
+  }
+}
+
+module.exports = {
+  Api115, AuthExpiredError, Api115Error, quotePlus, urlencode, toEntry, sameCid, MKDIR_EXISTS,
+  APP_VERSION, BASE_HEADERS, API_UPLOAD_INFO, API_FILE_LIST, API_DIR_ADD, API_UPLOAD_INIT,
+};
+},
+"bytes": function (module, exports, require) {
+'use strict';
+// 字节工具：UTF-8、hex、Base64 / Base64URL、拼接、小端整数。
+
+const B64_STD = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function lookup(alphabet) {
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < alphabet.length; i++) table[alphabet.charCodeAt(i)] = i;
+  return table;
+}
+const STD_LOOKUP = lookup(B64_STD);
+const URL_LOOKUP = lookup(B64_URL);
+
+function utf8Encode(text) {
+  return new TextEncoder().encode(text);
+}
+
+/** 严格 UTF-8 解码（非法字节抛错，与 Python bytes.decode('utf-8') 一致）。 */
+function utf8Decode(bytes) {
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
+function toHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+function fromHex(hex) {
+  if (typeof hex !== 'string' || hex.length % 2 || /[^0-9a-fA-F]/.test(hex)) {
+    throw new Error('invalid hex');
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+function encode64(bytes, alphabet, pad) {
+  let out = '';
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += alphabet[n >> 18] + alphabet[(n >> 12) & 63] + alphabet[(n >> 6) & 63] + alphabet[n & 63];
+  }
+  const rest = bytes.length - i;
+  if (rest === 1) {
+    const n = bytes[i] << 16;
+    out += alphabet[n >> 18] + alphabet[(n >> 12) & 63] + (pad ? '==' : '');
+  } else if (rest === 2) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += alphabet[n >> 18] + alphabet[(n >> 12) & 63] + alphabet[(n >> 6) & 63] + (pad ? '=' : '');
+  }
+  return out;
+}
+
+function decode64(text, table) {
+  const len = text.length;
+  if (len % 4 === 1) throw new Error('invalid base64 length');
+  const out = new Uint8Array(Math.floor((len * 3) / 4));
+  let acc = 0;
+  let bits = 0;
+  let o = 0;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    const v = c < 128 ? table[c] : -1;
+    if (v < 0) throw new Error('invalid base64 character');
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[o++] = (acc >> bits) & 0xff;
+    }
+  }
+  return out.subarray(0, o);
+}
+
+/** 标准 Base64（带 = 填充）。 */
+function b64Encode(bytes) {
+  return encode64(bytes, B64_STD, true);
+}
+
+/** 严格的标准 Base64 解码：只允许字母表字符，长度是 4 的倍数，= 只能出现在末尾 1~2 位。 */
+function b64Decode(text) {
+  if (typeof text !== 'string' || text.length % 4 !== 0) throw new Error('invalid base64');
+  const m = /^([A-Za-z0-9+/]*)(={0,2})$/.exec(text);
+  if (!m) throw new Error('invalid base64');
+  if (m[2] && (m[1].length + m[2].length) % 4 !== 0) throw new Error('invalid base64');
+  return decode64(m[1], STD_LOOKUP);
+}
+
+/** 无填充 Base64URL。 */
+function b64uEncode(bytes) {
+  return encode64(bytes, B64_URL, false);
+}
+
+function b64uDecode(text) {
+  return decode64(text.replace(/=+$/, ''), URL_LOOKUP);
+}
+
+function concatBytes(...parts) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function readU32LE(buf, off) {
+  return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
+}
+
+function writeU32LE(buf, off, value) {
+  buf[off] = value & 0xff;
+  buf[off + 1] = (value >>> 8) & 0xff;
+  buf[off + 2] = (value >>> 16) & 0xff;
+  buf[off + 3] = (value >>> 24) & 0xff;
+}
+
+function bigToBytes(value, length) {
+  const out = new Uint8Array(length);
+  let v = value;
+  for (let i = length - 1; i >= 0; i--) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  if (v !== 0n) throw new Error('integer too large');
+  return out;
+}
+
+function bytesToBig(bytes) {
+  let v = 0n;
+  for (const b of bytes) v = (v << 8n) | BigInt(b);
+  return v;
+}
+
+module.exports = {
+  utf8Encode, utf8Decode, toHex, fromHex,
+  b64Encode, b64Decode, b64uEncode, b64uDecode,
+  concatBytes, readU32LE, writeU32LE, bigToBytes, bytesToBig,
+};
+},
+"crc32": function (module, exports, require) {
+'use strict';
+// CRC-32（zlib / IEEE 802.3，多项式 0xEDB88320），与 Python zlib.crc32 一致。
+
+const TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  TABLE[n] = c >>> 0;
+}
+
+/** @param {Uint8Array} bytes @param {number} [crc=0] 续算时传入上一段结果 @returns {number} 无符号 32 位 */
+function crc32(bytes, crc = 0) {
+  let c = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < bytes.length; i++) c = TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+module.exports = { crc32 };
+},
+"dc115": function (module, exports, require) {
+'use strict';
+// dc115-v1 协议（PROTOCOL.md §1–§3、§4.5 challenge mac）：链接解析、密钥派生、清单解密与校验。
+// 参考实现：testdata/gen_vectors.py。key / enc_key / mac_key / 提取码只在本地使用，不外发。
+
+const { utf8Encode, utf8Decode, toHex, b64Decode, b64uDecode, concatBytes } = require('./bytes');
+const { sha256, hmacSha256Hex, hkdfSha256, aesGcmDecrypt } = require('./digest');
+
+const SALT = utf8Encode('dc115-salt-v1');
+const AAD = utf8Encode('dc115-manifest-v1');
+const MAX_PAYLOAD = 2097152; // §3.2：解码后的封包 ≤ 2 MiB，且 > 29 字节
+const MIN_PAYLOAD = 1 + 12 + 16;
+const MAX_JSON_BYTES = 16 * 1024 * 1024; // §3.2：解压后 ≤ 16 MiB，边解压边限长（防 gzip 炸弹）
+// §3.1 上限（与 testdata/gen_vectors.py 一致），长度按 Unicode 码点计
+const MAX_ITEMS = 5000;
+const MAX_EMPTY_DIRS = 5000;
+const MAX_PATH_SEGMENTS = 32;
+const MAX_SEGMENT_CHARS = 255;
+const MAX_PATH_CHARS = 1024;
+const SHA1_RE = /^[0-9a-f]{40}$/;
+const PREID_END = 131071;
+
+// §1/§2：「空白」只指 6 个 ASCII 字符 \t \n \v \f \r 和空格。String.prototype.trim()
+// 与 Python 默认的 str.strip() 还会去掉 U+3000、U+00A0（trim() 连 U+FEFF 也去）等
+// Unicode 空白，而这些在提取码里是有效字符，所以不能用。
+const STRIP_RE = /^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g;
+
+/** 只去掉首尾的 6 个 ASCII 空白字符。 */
+function asciiStrip(text) {
+  return String(text).replace(STRIP_RE, '');
+}
+
+class ManifestError extends Error {
+  constructor(code, message) {
+    super(message || code);
+    this.code = code;
+  }
+}
+
+// ── 链接（§1） ───────────────────────────────────────────────────────────
+
+/** dict(p.partition("=")[::2] for p in s.split("&") if p) */
+function splitPairs(text) {
+  const out = new Map();
+  for (const part of text.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    if (eq < 0) out.set(part, '');
+    else out.set(part.slice(0, eq), part.slice(eq + 1));
+  }
+  return out;
+}
+
+/** Python urllib.parse.unquote：%XX 连续段按 UTF-8（errors=replace）解码，不把 + 当空格。 */
+function pyUnquote(text) {
+  return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    const bytes = new Uint8Array(run.length / 3);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(run.substr(i * 3 + 1, 2), 16);
+    return new TextDecoder('utf-8').decode(bytes);
+  });
+}
+
+// §1 Relay 地址语法：http(s)://host[:port]，最多一个结尾 /；host 只能是 ASCII 字母数字 "-" "."，
+// 或方括号 IPv6 字面量；端口 1~65535；scheme 不分大小写。与 gen_vectors._RELAY_URL_RE 相同。
+// 不带 m 标志，"$" 只匹配串尾（不会放过结尾换行）。
+const RELAY_URL_RE = /^https?:\/\/(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?\/?$/i;
+
+function validRelayUrl(url) {
+  const m = RELAY_URL_RE.exec(url);
+  if (!m) return false;
+  return m[1] === undefined || (Number(m[1]) >= 1 && Number(m[1]) <= 65535);
+}
+
+/** "HTTPS://Host:443/" → "https://Host:443"（scheme 转小写、去掉结尾 /，主机名保持原样）。 */
+function canonicalRelay(url) {
+  const i = url.indexOf('://');
+  return url.slice(0, i).toLowerCase() + url.slice(i).replace(/\/$/, '');
+}
+
+function validShareId(text) {
+  return /^[A-Za-z0-9]{12}$/.test(text);
+}
+
+function validKey(text) {
+  if (!/^[A-Za-z0-9_-]{22}$/.test(text)) return false;
+  try {
+    return b64uDecode(text).length === 16;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * 解析网页短链 / dc115:// 紧凑码，结果格式与 testdata/vectors.json 的 links[].expected 相同。
+ * 首尾只去掉 6 个 ASCII 空白（§1）。
+ */
+function parseLink(input) {
+  const text = asciiStrip(input);
+  const lower = text.toLowerCase();
+  if (lower.startsWith('dc115://')) {
+    let body = text.slice('dc115://'.length);
+    let key = '';
+    const hashAt = body.indexOf('#');
+    if (hashAt >= 0) {
+      key = body.slice(hashAt + 1);
+      body = body.slice(0, hashAt);
+    }
+    const qAt = body.indexOf('?');
+    const shareId = qAt >= 0 ? body.slice(0, qAt) : body;
+    const query = qAt >= 0 ? body.slice(qAt + 1) : '';
+    let relay = null;
+    if (query) {
+      const params = splitPairs(query);
+      if (params.has('r')) {
+        const raw = pyUnquote(params.get('r'));
+        if (!validRelayUrl(raw)) return { error: 'invalid_relay' };
+        relay = canonicalRelay(raw);
+      }
+    }
+    if (!validShareId(shareId)) return { error: 'invalid_share_id' };
+    if (!validKey(key)) return { error: 'invalid_key' };
+    return { kind: 'dc115', share_id: shareId, key_b64u: key, relay };
+  }
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    // §1 按字面切分（不用会改写输入的 URL 解析器）：第一个 # 之后是 fragment，
+    // 其前第一个 ? 起是 query（忽略），剩余部分第一个 / 之前是 host[:port]，之后是路径。
+    const sep = text.indexOf('://');
+    const scheme = text.slice(0, sep).toLowerCase();
+    let rest = text.slice(sep + 3);
+    let fragment = '';
+    const h = rest.indexOf('#');
+    if (h >= 0) {
+      fragment = rest.slice(h + 1);
+      rest = rest.slice(0, h);
+    }
+    const q = rest.indexOf('?');
+    if (q >= 0) rest = rest.slice(0, q);
+    const slash = rest.indexOf('/');
+    const netloc = slash >= 0 ? rest.slice(0, slash) : rest;
+    const path = slash >= 0 ? rest.slice(slash) : '';
+    const segs = path.replace(/\/+$/, '').split('/');
+    if (segs.length !== 3 || segs[1] !== 's') return { error: 'not_a_share_link' };
+    const shareId = segs[2];
+    const key = splitPairs(fragment).get('k') || '';
+    if (!validShareId(shareId)) return { error: 'invalid_share_id' };
+    if (!validKey(key)) return { error: 'invalid_key' };
+    const relay = `${scheme}://${netloc}`;
+    if (!validRelayUrl(relay)) return { error: 'invalid_relay' };
+    return { kind: 'web', share_id: shareId, key_b64u: key, relay };
+  }
+  return { error: 'unrecognized' };
+}
+
+/**
+ * 旧格式：每行 `115://{path}|{size}|{sha1}[|{preid}]`。path 里允许出现 `|`（从右往左解析）。
+ * 返回 { kind: 'legacy', manifest } 或 { error, line }。
+ */
+function parseLegacyLines(input) {
+  const lines = String(input).split(/\r?\n/).map(asciiStrip).filter(Boolean);
+  if (!lines.length) return { error: 'empty' };
+  const items = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.toLowerCase().startsWith('115://')) return { error: 'invalid_legacy_line', line: i + 1 };
+    const parts = line.slice('115://'.length).split('|');
+    const hex40 = /^[0-9a-fA-F]{40}$/;
+    let preid = '';
+    if (parts.length >= 4 && hex40.test(parts[parts.length - 1]) && hex40.test(parts[parts.length - 2])
+      && /^\d+$/.test(parts[parts.length - 3])) {
+      preid = parts.pop().toLowerCase();
+    }
+    if (parts.length < 3) return { error: 'invalid_legacy_line', line: i + 1 };
+    const sha1 = parts.pop();
+    const sizeText = parts.pop();
+    const path = parts.join('|').replace(/^\/+|\/+$/g, '');
+    const size = Number(sizeText);
+    if (!hex40.test(sha1) || !/^\d+$/.test(sizeText) || !Number.isSafeInteger(size)) {
+      return { error: 'invalid_legacy_line', line: i + 1 };
+    }
+    items.push({ id: String(i + 1), path, size, sha1: sha1.toLowerCase(), preid });
+  }
+  try {
+    return { kind: 'legacy', manifest: validateManifest({ v: 1, title: '', created_at: 0, items }) };
+  } catch (e) {
+    return { error: 'invalid_legacy_manifest', message: e.message };
+  }
+}
+
+/** 用户输入：网页短链 / dc115:// 紧凑码（取第一行）或旧格式多行。 */
+function parseShareInput(input) {
+  const text = asciiStrip(input || '');
+  if (!text) return { error: 'empty' };
+  const firstLine = asciiStrip(text.split(/\r?\n/)[0]);
+  if (/^115:\/\//i.test(firstLine)) return parseLegacyLines(text);
+  return parseLink(firstLine);
+}
+
+// ── 密钥派生（§2） ─────────────────────────────────────────────────────
+
+async function deriveKeys(rawK, pwd) {
+  if (!(rawK instanceof Uint8Array) || rawK.length !== 16) throw new Error('raw_k must be 16 bytes');
+  const pwdBytes = utf8Encode(asciiStrip(pwd || ''));
+  const encKey = await hkdfSha256(rawK, SALT, concatBytes(utf8Encode('dc115-enc-v1:'), pwdBytes), 32);
+  const macKey = await hkdfSha256(rawK, SALT, concatBytes(utf8Encode('dc115-mac-v1:'), pwdBytes), 32);
+  const authToken = toHex(await sha256(concatBytes(utf8Encode('dc115-auth-v1:'), encKey)));
+  return { encKey, macKey, authToken };
+}
+
+function rawKeyFromLink(link) {
+  return b64uDecode(link.key_b64u);
+}
+
+// ── 清单（§3） ─────────────────────────────────────────────────────────
+
+async function gunzip(bytes, maxOut) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxOut) {
+      await reader.cancel().catch(() => {});
+      throw new ManifestError('too_large', '清单解压后过大');
+    }
+    chunks.push(value);
+  }
+  return concatBytes(...chunks);
+}
+
+async function decryptManifest(encKey, encryptedManifest) {
+  let payload;
+  try {
+    payload = b64Decode(encryptedManifest);
+  } catch (e) {
+    throw new ManifestError('bad_payload', '清单密文不是合法的 Base64');
+  }
+  if (payload.length > MAX_PAYLOAD) throw new ManifestError('bad_payload', '清单密文超过 2 MiB');
+  if (payload.length <= MIN_PAYLOAD) throw new ManifestError('bad_payload', '清单密文过短');
+  if (payload[0] !== 0x01) throw new ManifestError('bad_payload', `不支持的清单封包版本 ${payload[0]}`);
+  let gz;
+  try {
+    gz = await aesGcmDecrypt(encKey, payload.subarray(1, 13), payload.subarray(13), AAD);
+  } catch (e) {
+    throw new ManifestError('decrypt_failed', '解密失败：链接不完整或提取码错误');
+  }
+  let obj;
+  try {
+    obj = JSON.parse(utf8Decode(await gunzip(gz, MAX_JSON_BYTES)));
+  } catch (e) {
+    if (e instanceof ManifestError) throw e;
+    throw new ManifestError('bad_manifest', `清单无法解析：${e.message}`);
+  }
+  return validateManifest(obj);
+}
+
+function pathError(path) {
+  if (typeof path !== 'string' || !path) return '路径为空';
+  // 先查长度：后面的 split / 逐段检查就都限定在 MAX_PATH_CHARS 以内
+  if (tooLong(path, MAX_PATH_CHARS)) return `路径超过 ${MAX_PATH_CHARS} 个字符`;
+  if (path.startsWith('/') || path.endsWith('/')) return '路径不能以 / 开头或结尾';
+  if (path.includes('\x00') || path.includes('\\')) return '路径含非法字符';
+  const segs = path.split('/');
+  if (segs.length > MAX_PATH_SEGMENTS) return `路径超过 ${MAX_PATH_SEGMENTS} 层`;
+  for (const seg of segs) {
+    if (!seg) return '路径含空段';
+    if (seg === '.' || seg === '..') return '路径含 . 或 ..';
+    if (tooLong(seg, MAX_SEGMENT_CHARS)) return `路径中有一段超过 ${MAX_SEGMENT_CHARS} 个字符`;
+  }
+  return null;
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function hasOwn(o, k) {
+  return Object.prototype.hasOwnProperty.call(o, k);
+}
+
+/** Unicode 码点数（= Python len()；不能用 s.length）。 */
+function codePoints(s) {
+  let n = 0;
+  for (const _ of s) n++; // eslint-disable-line no-unused-vars
+  return n;
+}
+
+/** s 是否超过 max 个码点。一个码点占 1~2 个 UTF-16 单元，多数情况只看 s.length 就能判定，不必遍历超长串。 */
+function tooLong(s, max) {
+  if (s.length <= max) return false;
+  return s.length > 2 * max || codePoints(s) > max;
+}
+
+/**
+ * 按 §3.1 校验（判定与 gen_vectors.validate_manifest 一致），任何一项不合法整体拒绝，
+ * 抛 ManifestError('invalid_manifest')；合法时返回规范化副本（preid 统一为字符串，未知字段丢弃）。
+ * 注：JSON.parse 区分不了 1 与 1.0，所以 JSON 文本里的 1.0 这类整数值浮点数会被当作整数接受。
+ */
+function validateManifest(m) {
+  const fail = (msg) => {
+    throw new ManifestError('invalid_manifest', `清单不合法：${msg}`);
+  };
+  if (!isPlainObject(m)) fail('不是对象');
+  if (m.v !== 1) fail(`不支持的版本 ${JSON.stringify(m.v)}（v 必须是整数 1）`);
+  if (typeof m.title !== 'string' || tooLong(m.title, 200)) fail('title 必须是不超过 200 个字符的字符串');
+  if (!Number.isSafeInteger(m.created_at) || m.created_at < 0) fail('created_at 必须是 0 ~ 2^53−1 的整数（Unix 秒）');
+  if (!Array.isArray(m.items) || m.items.length < 1 || m.items.length > MAX_ITEMS) fail(`items 必须是 1~${MAX_ITEMS} 项的数组`);
+
+  const ids = new Set();
+  const files = new Set();
+  const items = m.items.map((it, idx) => {
+    const where = `items[${idx}]`;
+    if (!isPlainObject(it)) fail(`${where} 不是对象`);
+    if (typeof it.id !== 'string' || !it.id || tooLong(it.id, 32)) fail(`${where}.id 必须是 1~32 个字符的字符串`);
+    if (ids.has(it.id)) fail(`${where}.id 重复`);
+    ids.add(it.id);
+    const perr = pathError(it.path);
+    if (perr) fail(`${where}.path ${perr}`);
+    if (files.has(it.path)) fail(`${where}.path 重复`);
+    files.add(it.path);
+    if (!Number.isSafeInteger(it.size) || it.size < 0) fail(`${where}.size 必须是 0 ~ 2^53−1 的整数`);
+    if (typeof it.sha1 !== 'string' || !SHA1_RE.test(it.sha1)) fail(`${where}.sha1 必须是 40 位小写十六进制`);
+    // preid：省略或 "" 表示没有；null 不合法
+    const preid = hasOwn(it, 'preid') ? it.preid : '';
+    if (typeof preid !== 'string' || (preid && !SHA1_RE.test(preid))) fail(`${where}.preid 必须为空串或 40 位小写十六进制`);
+    return { id: it.id, path: it.path, size: it.size, sha1: it.sha1, preid };
+  });
+
+  const emptyDirs = hasOwn(m, 'empty_dirs') ? m.empty_dirs : [];
+  if (!Array.isArray(emptyDirs)) fail('empty_dirs 必须是数组');
+  if (emptyDirs.length > MAX_EMPTY_DIRS) fail(`empty_dirs 最多 ${MAX_EMPTY_DIRS} 项`);
+  const dirs = new Set();
+  for (const [idx, d] of emptyDirs.entries()) {
+    const perr = pathError(d);
+    if (perr) fail(`empty_dirs[${idx}] ${perr}`);
+    if (dirs.has(d)) fail(`empty_dirs[${idx}] 重复`);
+    if (files.has(d)) fail(`empty_dirs[${idx}] 与文件路径相同`);
+    dirs.add(d);
+  }
+
+  // 文件路径不能是另一个文件或空目录的上级（"a" 与 "a/b" 冲突）；空目录是文件的上级则允许
+  for (const p of [...files, ...dirs]) {
+    for (let at = p.indexOf('/'); at >= 0; at = p.indexOf('/', at + 1)) {
+      const parent = p.slice(0, at);
+      if (files.has(parent)) fail(`路径冲突：“${parent}”既是文件又是“${p}”的上级目录`);
+    }
+  }
+
+  return { v: 1, title: m.title, created_at: m.created_at, items, empty_dirs: [...dirs] };
+}
+
+// ── challenge（§4.5） ───────────────────────────────────────────────────
+
+function challengeMac(macKey, shareId, itemId, start, end, ts) {
+  return hmacSha256Hex(macKey, `dc115-challenge-v1|${shareId}|${itemId}|${start}|${end}|${ts}`);
+}
+
+module.exports = {
+  SHA1_RE, PREID_END, ManifestError, MAX_JSON_BYTES,
+  asciiStrip, parseLink, parseLegacyLines, parseShareInput,
+  deriveKeys, rawKeyFromLink, decryptManifest, validateManifest, challengeMac,
+};
+},
+"digest": function (module, exports, require) {
+'use strict';
+// WebCrypto 摘要封装（浏览器与 Node 22 都有 globalThis.crypto.subtle）。
+
+const { utf8Encode, toHex } = require('./bytes');
+
+function subtle() {
+  const c = globalThis.crypto;
+  if (!c || !c.subtle) throw new Error('当前环境不支持 WebCrypto（需要 HTTPS 页面）');
+  return c.subtle;
+}
+
+function asBytes(input) {
+  return typeof input === 'string' ? utf8Encode(input) : input;
+}
+
+async function sha1Hex(input) {
+  return toHex(new Uint8Array(await subtle().digest('SHA-1', asBytes(input))));
+}
+
+async function sha256(input) {
+  return new Uint8Array(await subtle().digest('SHA-256', asBytes(input)));
+}
+
+async function hmacSha256Hex(key, message) {
+  const k = await subtle().importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return toHex(new Uint8Array(await subtle().sign('HMAC', k, asBytes(message))));
+}
+
+async function hkdfSha256(ikm, salt, info, length) {
+  const k = await subtle().importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  const bits = await subtle().deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, k, length * 8);
+  return new Uint8Array(bits);
+}
+
+async function aesGcmDecrypt(key, iv, data, aad) {
+  const k = await subtle().importKey('raw', key, { name: 'AES-GCM' }, false, ['decrypt']);
+  const out = await subtle().decrypt({ name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 }, k, data);
+  return new Uint8Array(out);
+}
+
+module.exports = { subtle, sha1Hex, sha256, hmacSha256Hex, hkdfSha256, aesGcmDecrypt };
+},
+"ecc115": function (module, exports, require) {
+'use strict';
+// 115 上传接口的 ECC 传输加密，与 DriveCat 的实现逐项一致：
+//   ECDH(P-224, 115 服务器公钥) → 共享密钥 x 坐标(28B)：前 16B 为 AES key，后 16B 为 IV；
+//   encodeToken → k_ec 查询参数；encode → AES-128-CBC(零填充) 请求体；decode → 响应解密 + LZ4 解压。
+
+const { fromHex, utf8Encode, b64Encode, concatBytes, readU32LE, writeU32LE, bigToBytes, bytesToBig } = require('./bytes');
+const p224 = require('./p224');
+const { aesCbcEncrypt, aesCbcDecrypt } = require('./aes');
+const { crc32 } = require('./crc32');
+const { blockUncompress } = require('./lz4');
+
+const SERVER_KEY = fromHex(
+  '0457a29257cd2320e5d6d143322fa4bb8a3cf9d3cc623ef5edac62b7678a89c9'
+  + '1a83ba800d6129f522d034c895dd2465243addc250953beeba',
+);
+const CRC_SALT = utf8Encode('^j>WD3Kr?J2gLFjD4W2y@');
+const BLOCK_OUT = 8192;
+const MAX_OUTPUT = 16 * 1024 * 1024;
+
+function defaultRandomBytes(n) {
+  const out = new Uint8Array(n);
+  globalThis.crypto.getRandomValues(out);
+  return out;
+}
+
+class EccCipher {
+  /**
+   * @param {object} [opts]
+   * @param {bigint|Uint8Array} [opts.privateKey] 仅测试用：固定 ECDH 私钥
+   * @param {(n:number)=>Uint8Array} [opts.randomBytes] 随机源（测试时注入）
+   */
+  constructor(opts = {}) {
+    this.randomBytes = opts.randomBytes || defaultRandomBytes;
+    let d = opts.privateKey;
+    if (d instanceof Uint8Array) d = bytesToBig(d);
+    if (d === undefined || d === null) d = p224.randomScalar(this.randomBytes);
+    if (typeof d !== 'bigint' || d <= 0n || d >= p224.N) throw new Error('invalid P-224 private key');
+
+    const pub = p224.multiply(d, p224.G);
+    const compressed = p224.encodeCompressed(pub); // 29 字节
+    this.pubKey = new Uint8Array(compressed.length + 1); // 前面补一个 0，共 30 字节
+    this.pubKey.set(compressed, 1);
+
+    const shared = p224.multiply(d, p224.decodeUncompressed(SERVER_KEY));
+    if (!shared) throw new Error('invalid shared secret');
+    const secret = bigToBytes(shared.x, p224.BYTES);
+    this.aesKey = secret.slice(0, 16);
+    this.aesIv = secret.slice(secret.length - 16);
+  }
+
+  /** k_ec 参数：48 字节 → 标准 Base64。 */
+  encodeToken(timestamp) {
+    if (!Number.isInteger(timestamp) || timestamp < 0 || timestamp > 0xffffffff) {
+      throw new Error('timestamp out of range');
+    }
+    const buf = new Uint8Array(48);
+    buf.set(this.pubKey.subarray(0, 15), 0);
+    buf.set(this.pubKey.subarray(15), 24);
+    buf[16] = 115;
+    buf[40] = 1;
+    writeU32LE(buf, 20, timestamp);
+    const [r1, r2] = this.randomBytes(2);
+    for (let i = 0; i < 44; i++) buf[i] ^= i < 24 ? r1 : r2;
+    writeU32LE(buf, 44, crc32(concatBytes(CRC_SALT, buf.subarray(0, 44))));
+    return b64Encode(buf);
+  }
+
+  /** 请求体加密：末尾补 0 到 16 的倍数（已对齐则不补）后 AES-128-CBC。 */
+  encode(input) {
+    const pad = (16 - (input.length % 16)) % 16;
+    const plain = new Uint8Array(input.length + pad);
+    plain.set(input);
+    return aesCbcEncrypt(this.aesKey, this.aesIv, plain);
+  }
+
+  /** 响应解密：校验尾部 12 字节 CRC，AES-CBC 解密后按 8 KiB 输出块做 LZ4 解压。 */
+  decode(input) {
+    const cryptosize = input.length - 12;
+    if (cryptosize < 12) throw new Error('Invalid EC data: too short');
+    const tail = input.slice(cryptosize);
+    const checksum = crc32(concatBytes(CRC_SALT, tail.subarray(0, 8)));
+    if (checksum !== readU32LE(tail, 8)) throw new Error('Invalid EC data: checksum mismatch');
+    for (let i = 0; i < 4; i++) tail[i] ^= tail[7];
+    let remaining = readU32LE(tail, 0);
+    if (remaining > MAX_OUTPUT) throw new Error('Invalid EC data: output too large');
+
+    const plain = aesCbcDecrypt(this.aesKey, this.aesIv, input.subarray(0, cryptosize));
+    // 与 Go 版（elevengo）一致：每个压缩块解到输出的下一个 8 KiB 窗口。
+    // Python 版在输出超过 8 KiB 时会因 bytearray 切片拷贝只返回最后一段，115 的
+    // initupload 响应远小于 8 KiB，单块情况下两者逐字节一致。
+    const output = new Uint8Array(remaining);
+    let src = 0;
+    let pos = 0;
+    while (remaining > 0) {
+      const bufSize = Math.min(remaining, BLOCK_OUT);
+      if (src + 2 > plain.length) throw new Error('Invalid EC data: truncated block header');
+      const srcSize = plain[src] | (plain[src + 1] << 8);
+      blockUncompress(plain.subarray(src + 2, src + 2 + srcSize), output.subarray(pos));
+      src += srcSize + 2;
+      pos += bufSize;
+      remaining -= bufSize;
+    }
+    return output;
+  }
+}
+
+module.exports = { EccCipher, SERVER_KEY, CRC_SALT };
+},
+"lz4": function (module, exports, require) {
+'use strict';
+// LZ4 风格的块解压，与 DriveCat 的实现逐行一致：
+// 读到越界时停止（不抛错），由上层的 JSON 解析发现数据损坏。
+// 唯一差异：匹配偏移指向缓冲区之前（DriveCat 那边会因负下标回绕读到垃圾）时这里直接抛错。
+
+/**
+ * @param {Uint8Array} src 压缩块
+ * @param {Uint8Array} dst 输出窗口（就地写入）
+ * @returns {number} 写入 dst 的字节数
+ */
+function blockUncompress(src, dst) {
+  let si = 0;
+  let di = 0;
+  const sl = src.length;
+  const dl = dst.length;
+
+  // 返回 -1 表示读越界（对应 Python 的 err 标志）
+  function readExtraLength() {
+    let length = 0;
+    for (;;) {
+      if (si >= sl) return -1;
+      const v = src[si++];
+      length += v;
+      if (v !== 0xff) return length;
+    }
+  }
+
+  for (;;) {
+    if (si >= sl) break;
+    const token = src[si++];
+    let literalLen = token >> 4;
+    let matchLen = 4 + (token & 0x0f);
+
+    if (literalLen > 0) {
+      if (literalLen === 0x0f) {
+        const extra = readExtraLength();
+        if (extra < 0) break;
+        literalLen += extra;
+      }
+      if (si + literalLen > sl) break;
+      if (di + literalLen > dl) break;
+      dst.set(src.subarray(si, si + literalLen), di);
+      si += literalLen;
+      di += literalLen;
+    }
+
+    if (si >= sl) break;
+
+    if (si + 2 > sl) break;
+    const offset = src[si] | (src[si + 1] << 8);
+    si += 2;
+
+    if (matchLen === 0x13) {
+      const extra = readExtraLength();
+      if (extra < 0) break;
+      matchLen += extra;
+    }
+
+    if (di + matchLen > dl) break;
+    const start = di - offset;
+    if (offset === 0 || start < 0) throw new Error('lz4: invalid match offset');
+    // 逐字节复制，允许重叠（offset < matchLen 时是行程编码）
+    for (let i = 0; i < matchLen; i++) dst[di + i] = dst[start + i];
+    di += matchLen;
+  }
+  return di;
+}
+
+module.exports = { blockUncompress };
+},
+"main": function (module, exports, require) {
+'use strict';
+// 入口：GM_xmlhttpRequest 传输层、设置存储、浮动按钮、#dc115=… 自动打开（PROTOCOL.md §7 第 5 步）。
+// @run-at document-start：#dc115=… 里带着分享密钥，要在 115 自己的脚本读到 location.href 之前
+// 取出并从地址栏抹掉；界面等 DOMContentLoaded 之后再挂。
+
+/* global GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_registerMenuCommand, GM */
+
+function gmXhr() {
+  if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
+  if (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function') return (d) => GM.xmlHttpRequest(d);
+  throw new Error('缺少 GM_xmlhttpRequest 权限');
+}
+
+/**
+ * 统一传输层：{method,url,headers,body,responseType:'text'|'bytes',anonymous,timeout} → {status, body}
+ * 115 请求带浏览器 Cookie（anonymous=false）；Relay 请求不带（anonymous=true）。
+ */
+function gmRequest({ method = 'GET', url, headers = {}, body, responseType = 'text', anonymous = false, timeout = 60000 }) {
+  return new Promise((resolve, reject) => {
+    const details = {
+      method,
+      url,
+      headers,
+      timeout,
+      anonymous,
+      onload: (r) => {
+        const out = responseType === 'bytes'
+          ? new Uint8Array(r.response || new ArrayBuffer(0))
+          : (typeof r.responseText === 'string' ? r.responseText : String(r.response ?? ''));
+        resolve({ status: r.status, body: out });
+      },
+      onerror: (r) => reject(new Error(r && r.error ? String(r.error) : '请求失败')),
+      ontimeout: () => reject(new Error('请求超时')),
+      onabort: () => reject(new Error('请求被中止')),
+    };
+    if (body !== undefined) details.data = body instanceof Uint8Array ? new Blob([body]) : body;
+    if (responseType === 'bytes') details.responseType = 'arraybuffer';
+    gmXhr()(details);
+  });
+}
+
+function gmSettings() {
+  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  return {
+    get: (key, def) => (hasGM ? GM_getValue(key, def) : def),
+    set: (key, value) => {
+      if (hasGM) GM_setValue(key, value);
+    },
+  };
+}
+
+function cidFromUrl(href) {
+  try {
+    const cid = new URL(href).searchParams.get('cid');
+    return cid && /^\d+$/.test(cid) ? cid : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 当前打开的 115 目录：优先读文件列表 iframe（wangpan）的地址，其次顶层地址，默认根目录 0。 */
+function getCurrentCid(doc = document, loc = location) {
+  try {
+    const frame = doc.querySelector('iframe[name="wangpan"], iframe#wangpan');
+    const href = frame && frame.contentWindow && frame.contentWindow.location.href;
+    const cid = href && cidFromUrl(href);
+    if (cid) return cid;
+  } catch (e) {
+    // 跨域或尚未加载
+  }
+  return cidFromUrl(loc.href) || '0';
+}
+
+/**
+ * 从 location.hash 取出 dc115=<encodeURIComponent(链接)> 并立刻从地址栏抹掉（history.replaceState），
+ * 其余 hash 片段原样保留。没有 dc115= 时返回 null。
+ */
+function takeDc115FromHash(loc, hist) {
+  const hash = (loc.hash || '').replace(/^#/, '');
+  if (!hash) return null;
+  const parts = hash.split('&');
+  const idx = parts.findIndex((p) => p.startsWith('dc115='));
+  if (idx < 0) return null;
+  let link = '';
+  try {
+    link = decodeURIComponent(parts[idx].slice('dc115='.length));
+  } catch (e) {
+    link = '';
+  }
+  const rest = parts.filter((p, i) => i !== idx && p);
+  hist.replaceState(hist.state, '', loc.pathname + loc.search + (rest.length ? `#${rest.join('&')}` : ''));
+  return link;
+}
+
+function boot() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  if (window.top !== window.self) return; // 只在顶层页面挂按钮（@noframes 的兜底）
+
+  // 1. 立刻（document-start）取出并抹掉 #dc115=…，此时界面还没挂上，先记下来
+  let pending = takeDc115FromHash(location, history);
+  let app = null;
+  // 来自地址栏的链接可能是任何网页构造的：fromHash 让界面先确认 Relay 地址再发请求
+  const deliver = (link) => app.open({ text: link, auto: !!link, fromHash: true });
+  window.addEventListener('hashchange', () => {
+    const link = takeDc115FromHash(location, history);
+    if (link === null) return;
+    if (app) deliver(link);
+    else pending = link;
+  });
+  // 任务进行中离开 / 刷新页面先确认
+  window.addEventListener('beforeunload', (ev) => (app ? app.onBeforeUnload(ev) : undefined));
+
+  // 2. DOM 就绪后挂界面，再打开先前记下的链接
+  const start = () => {
+    if (app) return;
+    const { App } = require('./ui');
+    app = new App({ request: gmRequest, settings: gmSettings(), getCurrentCid: () => getCurrentCid() });
+    app.mount();
+    if (pending !== null) {
+      const link = pending;
+      pending = null;
+      deliver(link);
+    }
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  else start();
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('秒传导入', () => app && app.open());
+    GM_registerMenuCommand('秒传导入设置', () => app && app.open({ view: 'settings' }));
+  }
+}
+
+module.exports = { boot, gmRequest, cidFromUrl, getCurrentCid, takeDc115FromHash };
+},
+"md5": function (module, exports, require) {
+'use strict';
+// MD5（RFC 1321）。浏览器 WebCrypto 不提供 MD5，115 上传 token 需要它。
+
+const S = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+const K = new Int32Array([
+  0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+  0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+  0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+  0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+  0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+  0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+  0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+  0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]);
+
+/** @param {Uint8Array|string} input 字符串按 UTF-8 编码 @returns {Uint8Array} 16 字节摘要 */
+function md5Bytes(input) {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  const len = bytes.length;
+  const nBlocks = ((len + 8) >>> 6) + 1;
+  const words = new Int32Array(nBlocks * 16);
+  for (let i = 0; i < len; i++) words[i >> 2] |= bytes[i] << ((i & 3) * 8);
+  words[len >> 2] |= 0x80 << ((len & 3) * 8);
+  words[nBlocks * 16 - 2] = (len * 8) | 0;
+  words[nBlocks * 16 - 1] = Math.floor(len / 0x20000000) | 0;
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89 | 0;
+  let c0 = 0x98badcfe | 0;
+  let d0 = 0x10325476;
+  for (let blk = 0; blk < nBlocks; blk++) {
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    const base = blk * 16;
+    for (let i = 0; i < 64; i++) {
+      let f;
+      let g;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) & 15;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) & 15;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) & 15;
+      }
+      f = (f + a + K[i] + words[base + g]) | 0;
+      a = d;
+      d = c;
+      c = b;
+      b = (b + ((f << S[i]) | (f >>> (32 - S[i])))) | 0;
+    }
+    a0 = (a0 + a) | 0;
+    b0 = (b0 + b) | 0;
+    c0 = (c0 + c) | 0;
+    d0 = (d0 + d) | 0;
+  }
+  const out = new Uint8Array(16);
+  [a0, b0, c0, d0].forEach((w, i) => {
+    out[i * 4] = w & 0xff;
+    out[i * 4 + 1] = (w >>> 8) & 0xff;
+    out[i * 4 + 2] = (w >>> 16) & 0xff;
+    out[i * 4 + 3] = (w >>> 24) & 0xff;
+  });
+  return out;
+}
+
+/** 小写十六进制 MD5。 */
+function md5Hex(input) {
+  let out = '';
+  for (const b of md5Bytes(input)) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+module.exports = { md5Bytes, md5Hex };
+},
+"p224": function (module, exports, require) {
+'use strict';
+// NIST P-224 椭圆曲线（仿射坐标 + BigInt）。WebCrypto 只支持 P-256/384/521，115 用的是 P-224。
+// 不追求常数时间：私钥是每次页面会话临时生成的 ECDH 密钥，只用于 115 上传接口的传输加密。
+
+const { bigToBytes, bytesToBig } = require('./bytes');
+
+const P = (1n << 224n) - (1n << 96n) + 1n;
+const A = P - 3n;
+const B = 0xb4050a850c04b3abf54132565044b0b7d7bfd8ba270b39432355ffb4n;
+const N = 0xffffffffffffffffffffffffffff16a2e0b8f03e13dd29455c5c2a3dn;
+const G = Object.freeze({
+  x: 0xb70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21n,
+  y: 0xbd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34n,
+});
+const BYTES = 28;
+
+function mod(a) {
+  const r = a % P;
+  return r < 0n ? r + P : r;
+}
+
+function inv(a) {
+  // 扩展欧几里得
+  let [r0, r1] = [mod(a), P];
+  let [s0, s1] = [1n, 0n];
+  if (r0 === 0n) throw new Error('inverse of zero');
+  while (r1 !== 0n) {
+    const q = r0 / r1;
+    [r0, r1] = [r1, r0 - q * r1];
+    [s0, s1] = [s1, s0 - q * s1];
+  }
+  return mod(s0);
+}
+
+function isOnCurve(pt) {
+  if (!pt) return false;
+  const { x, y } = pt;
+  if (x < 0n || x >= P || y < 0n || y >= P) return false;
+  return mod(y * y - (x * x * x + A * x + B)) === 0n;
+}
+
+function double(pt) {
+  if (!pt || pt.y === 0n) return null;
+  const l = mod((3n * pt.x * pt.x + A) * inv(2n * pt.y));
+  const x = mod(l * l - 2n * pt.x);
+  return { x, y: mod(l * (pt.x - x) - pt.y) };
+}
+
+function add(p1, p2) {
+  if (!p1) return p2;
+  if (!p2) return p1;
+  if (p1.x === p2.x) {
+    if (mod(p1.y + p2.y) === 0n) return null;
+    return double(p1);
+  }
+  const l = mod((p2.y - p1.y) * inv(p2.x - p1.x));
+  const x = mod(l * l - p1.x - p2.x);
+  return { x, y: mod(l * (p1.x - x) - p1.y) };
+}
+
+/** k·pt，null 表示无穷远点。 */
+function multiply(k, pt) {
+  let acc = null;
+  for (let i = BigInt(k.toString(2).length) - 1n; i >= 0n; i--) {
+    acc = double(acc);
+    if ((k >> i) & 1n) acc = add(acc, pt);
+  }
+  return acc;
+}
+
+/** 解析 04||X||Y 非压缩点并校验在曲线上。 */
+function decodeUncompressed(bytes) {
+  if (bytes.length !== 1 + 2 * BYTES || bytes[0] !== 0x04) throw new Error('bad uncompressed point');
+  const pt = { x: bytesToBig(bytes.subarray(1, 1 + BYTES)), y: bytesToBig(bytes.subarray(1 + BYTES)) };
+  if (!isOnCurve(pt)) throw new Error('point not on P-224');
+  return pt;
+}
+
+/** 02/03||X 压缩点（29 字节）。 */
+function encodeCompressed(pt) {
+  const out = new Uint8Array(1 + BYTES);
+  out[0] = 0x02 | Number(pt.y & 1n);
+  out.set(bigToBytes(pt.x, BYTES), 1);
+  return out;
+}
+
+/** 用 randomBytes(n) 生成 [1, N-1] 内的私钥（多取 8 字节使取模偏差可忽略）。 */
+function randomScalar(randomBytes) {
+  const raw = bytesToBig(randomBytes(BYTES + 8));
+  return (raw % (N - 1n)) + 1n;
+}
+
+module.exports = {
+  P, A, B, N, G, BYTES,
+  isOnCurve, add, double, multiply, decodeUncompressed, encodeCompressed, randomScalar,
+};
+},
+"relay": function (module, exports, require) {
+'use strict';
+// Relay HTTP 客户端（PROTOCOL.md §4.3–4.5）。只发送 auth_token 与 challenge 的 HMAC，
+// 从不发送 key / enc_key / mac_key / 提取码。请求不带 Cookie（anonymous）。
+
+const { asciiStrip } = require('./dc115');
+
+class RelayError extends Error {
+  constructor(status, code, message) {
+    super(message || code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const MESSAGES = {
+  share_not_found: '分享不存在或已过期',
+  invalid_auth_token: '提取码错误或链接不完整',
+  too_many_attempts: '尝试次数过多，请一小时后再试',
+  rate_limited: 'Relay 请求过于频繁',
+  share_offline: '分享方不在线',
+  provider_busy: '分享方繁忙',
+  share_limit_exceeded: '已超过分享方设置的校验次数上限',
+  challenge_rejected: '分享方拒绝了校验请求（签名或时间不对，请检查电脑时间）',
+  item_not_found: '分享方找不到该文件',
+  invalid_range: '校验区间不合法',
+  provider_error: '分享方读取文件出错',
+  challenge_timeout: '等待分享方应答超时',
+  invalid_request: '请求格式不正确',
+  network_error: '无法连接 Relay',
+  bad_response: 'Relay 响应格式不正确',
+};
+
+function describeRelayError(err) {
+  if (!(err instanceof RelayError)) return String(err && err.message ? err.message : err);
+  const base = MESSAGES[err.code] || `Relay 错误 ${err.code}`;
+  return err.status ? `${base}（HTTP ${err.status}）` : base;
+}
+
+/** Relay 基址只能是 scheme://host[:port]（http/https），返回规范化的 origin。 */
+function normalizeRelayBase(input) {
+  const text = asciiStrip(input || '').replace(/\/+$/, '');
+  let u;
+  try {
+    u = new URL(text);
+  } catch (e) {
+    throw new Error('Relay 地址格式不正确，应为 https://host[:port]');
+  }
+  if (!['http:', 'https:'].includes(u.protocol) || !u.host) throw new Error('Relay 地址必须是 http(s)://');
+  if ((u.pathname && u.pathname !== '/') || u.search || u.hash || u.username || u.password) {
+    throw new Error('Relay 地址只能包含 scheme://host[:port]');
+  }
+  return `${u.protocol}//${u.host}`;
+}
+
+class RelayClient {
+  constructor({ request, base, timeoutMs = 40000 }) {
+    this.request = request;
+    this.base = normalizeRelayBase(base);
+    this.timeoutMs = timeoutMs;
+  }
+
+  get host() {
+    return new URL(this.base).host;
+  }
+
+  async _call(method, path, { authToken, body } = {}) {
+    const headers = { Accept: 'application/json' };
+    if (authToken) headers['X-Auth-Token'] = authToken;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let resp;
+    try {
+      resp = await this.request({
+        method,
+        url: this.base + path,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        responseType: 'text',
+        anonymous: true,
+        timeout: this.timeoutMs,
+      });
+    } catch (e) {
+      throw new RelayError(0, 'network_error', `无法连接 Relay：${e && e.message ? e.message : e}`);
+    }
+    let data = null;
+    try {
+      data = JSON.parse(resp.body);
+    } catch (e) {
+      data = null;
+    }
+    if (resp.status >= 200 && resp.status < 300) {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new RelayError(resp.status, 'bad_response', 'Relay 响应格式不正确');
+      }
+      return data;
+    }
+    const code = data && typeof data.error === 'string' ? data.error : `http_${resp.status}`;
+    throw new RelayError(resp.status, code, (data && data.message) || '');
+  }
+
+  meta(shareId) {
+    return this._call('GET', `/v1/shares/${encodeURIComponent(shareId)}/meta`);
+  }
+
+  async getShare(shareId, authToken) {
+    const data = await this._call('GET', `/v1/shares/${encodeURIComponent(shareId)}`, { authToken });
+    if (typeof data.encrypted_manifest !== 'string') throw new RelayError(200, 'bad_response', '缺少 encrypted_manifest');
+    return data;
+  }
+
+  /** @returns {Promise<string>} 区间 SHA1（40 位小写） */
+  async challenge(shareId, authToken, { item_id, start, end, ts, mac }) {
+    const data = await this._call('POST', `/v1/shares/${encodeURIComponent(shareId)}/challenge`, {
+      authToken,
+      body: { item_id, start, end, ts, mac },
+    });
+    if (typeof data.sha1 !== 'string' || !/^[0-9a-f]{40}$/.test(data.sha1)) {
+      throw new RelayError(200, 'bad_response', 'challenge 响应缺少合法的 sha1');
+    }
+    return data.sha1;
+  }
+}
+
+module.exports = { RelayClient, RelayError, describeRelayError, normalizeRelayBase };
+},
+"runner": function (module, exports, require) {
+'use strict';
+// 导入任务状态机（PROTOCOL.md §8）：
+//   建目录（列举 + files/add，幂等）→ 同名同 SHA1 去重 → 逐文件秒传（间隔 500ms，最多 3 轮握手）
+//   二次校验：整文件区间 → 清单 sha1；有 preid 且 0-131071 → preid；否则向 Relay 发 challenge（带 HMAC）
+//   Relay 429 provider_busy / 504 → 退避 2s、5s 后从头重发秒传；仍失败 → failed
+//   自己的 115 凭证失效 → 整个任务暂停（auth_expired），重新登录后「继续」。
+//   每次运行都重新读取 115 登录态；任务绑定第一次运行时的账号，换了账号立即中止。
+
+const { AuthExpiredError, Api115Error, MKDIR_EXISTS } = require('./api115');
+const { RelayError, describeRelayError } = require('./relay');
+const { challengeMac, PREID_END } = require('./dc115');
+
+const FINAL_STATUSES = ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired'];
+const STATUS_LABELS = {
+  pending: '等待',
+  running: '进行中',
+  success: '成功',
+  skipped: '已存在',
+  unavailable: '115 无此文件',
+  share_offline: '分享方离线',
+  failed: '失败',
+  auth_expired: '登录失效',
+};
+const RETRYABLE_RELAY_CODES = new Set(['provider_busy', 'challenge_timeout', 'rate_limited', 'network_error']);
+const DEFAULTS = Object.freeze({
+  intervalMs: 500,
+  prepIntervalMs: 300, // 准备阶段每次建目录 / 列举后的间隔（防 115 频率限制）
+  backoffsMs: [2000, 5000],
+  maxRounds: 3,
+  verifyAttempts: 3,
+  verifyIntervalMs: 1000,
+});
+
+class CancelledError extends Error {
+  constructor() {
+    super('已取消');
+  }
+}
+
+/** 任务进行中（或暂停后继续时）当前 115 登录的账号与任务开始时不同。 */
+class AccountChangedError extends Error {
+  constructor(expected, actual) {
+    super(`115 账号已切换：任务开始时是 user_id=${expected}，现在登录的是 user_id=${actual}。`
+      + '任务已中止，以免把文件导入到另一个账号；请切回原账号后点“继续”，或开始新的导入');
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+// 还能「继续」或「重试」的状态
+const UNFINISHED_STATUSES = new Set(['pending', 'running', 'auth_expired', 'failed', 'share_offline']);
+
+function parentOf(path) {
+  const i = path.lastIndexOf('/');
+  return i < 0 ? '' : path.slice(0, i);
+}
+
+function baseName(path) {
+  return path.slice(path.lastIndexOf('/') + 1);
+}
+
+/** 'a/b/c' → ['a', 'a/b']（按 / 的位置切，线性，不反复 split / join）。 */
+function ancestors(path) {
+  const out = [];
+  for (let at = path.indexOf('/'); at >= 0; at = path.indexOf('/', at + 1)) out.push(path.slice(0, at));
+  return out;
+}
+
+function depth(path) {
+  if (!path) return 0;
+  let n = 1;
+  for (let at = path.indexOf('/'); at >= 0; at = path.indexOf('/', at + 1)) n++;
+  return n;
+}
+
+function errMessage(e) {
+  return e && e.message ? e.message : String(e);
+}
+
+class ImportJob {
+  /**
+   * @param {object} o
+   * @param {import('./api115').Api115} o.api
+   * @param {import('./relay').RelayClient|null} [o.relay] 旧格式链接为 null
+   * @param {{shareId:string, authToken:string, macKey:Uint8Array}|null} [o.share]
+   * @param {{items:object[]}} o.manifest 已校验的清单
+   * @param {string[]} [o.itemIds] 勾选的 item id（默认全部）
+   * @param {string[]} [o.emptyDirs] 勾选的空目录
+   * @param {string} [o.targetCid] 目标目录 cid
+   * @param {object} [o.options] intervalMs / backoffsMs / maxRounds / verifyAttempts / verifyIntervalMs
+   * @param {(ms:number)=>Promise} [o.sleep]
+   * @param {()=>number} [o.now] 毫秒
+   * @param {(job:ImportJob, entry?:object)=>void} [o.onChange]
+   */
+  constructor(o) {
+    this.api = o.api;
+    this.relay = o.relay || null;
+    this.share = o.share || null;
+    this.targetCid = String(o.targetCid ?? '0');
+    this.options = { ...DEFAULTS, ...(o.options || {}) };
+    this.sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.now = o.now || (() => Date.now());
+    this.onChange = o.onChange || (() => {});
+
+    const wanted = o.itemIds ? new Set(o.itemIds) : null;
+    this.files = o.manifest.items
+      .filter((item) => !wanted || wanted.has(item.id))
+      .map((item) => ({ type: 'file', item, path: item.path, status: 'pending', message: '' }));
+    this.dirs = (o.emptyDirs || []).map((path) => ({ type: 'dir', path, status: 'pending', message: '' }));
+
+    this.state = 'idle'; // idle | running | done | cancelled | paused | error
+    this.error = '';
+    this.current = null;
+    this.cancelRequested = false;
+    this.accountId = null; // 第一次运行时登录的 115 user_id；之后每次运行 / 复核都必须一致
+    this.dirIds = new Map([['', this.targetCid]]);
+    this.listings = new Map();
+    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0 };
+    this._cancelWaiters = new Set();
+  }
+
+  emit(entry) {
+    try {
+      this.onChange(this, entry);
+    } catch (e) {
+      // 界面回调出错不影响任务
+    }
+  }
+
+  /** 还没完成、可以「继续」或「重试」的条目数（文件 + 空目录）。 */
+  unfinishedCount() {
+    let n = 0;
+    for (const e of this.files) if (UNFINISHED_STATUSES.has(e.status)) n++;
+    for (const d of this.dirs) if (d.status !== 'success') n++;
+    return n;
+  }
+
+  counts() {
+    const c = { total: this.files.length, pending: 0, running: 0 };
+    for (const s of FINAL_STATUSES) c[s] = 0;
+    for (const f of this.files) c[f.status] = (c[f.status] || 0) + 1;
+    return c;
+  }
+
+  cancel() {
+    if (this.state !== 'running') return;
+    this.cancelRequested = true;
+    for (const fn of [...this._cancelWaiters]) fn();
+    this.emit();
+  }
+
+  _checkCancel() {
+    if (this.cancelRequested) throw new CancelledError();
+  }
+
+  /** 记下 / 核对任务所属的 115 账号（换了账号抛 AccountChangedError）。 */
+  _checkAccount() {
+    const uid = this.api.userId;
+    if (!uid) return;
+    if (this.accountId === null) this.accountId = uid;
+    else if (uid !== this.accountId) throw new AccountChangedError(this.accountId, uid);
+  }
+
+  /** 失败后复核登录态（失效抛 AuthExpiredError），顺带核对账号没换。 */
+  async _recheck() {
+    await this.api.recheckAuth();
+    this._checkAccount();
+  }
+
+  /** 准备阶段每次建目录 / 列举之后歇一下；取消时直接返回，由后面的 _checkCancel 处理。 */
+  async _pace() {
+    if (!(this.options.prepIntervalMs > 0) || this.cancelRequested) return;
+    try {
+      await this._wait(this.options.prepIntervalMs);
+    } catch (e) {
+      if (!(e instanceof CancelledError)) throw e;
+    }
+  }
+
+  _wait(ms) {
+    this._checkCancel();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onCancel = () => {
+        if (settled) return;
+        settled = true;
+        this._cancelWaiters.delete(onCancel);
+        reject(new CancelledError());
+      };
+      this._cancelWaiters.add(onCancel);
+      Promise.resolve(this.sleep(ms)).then(() => {
+        if (settled) return;
+        settled = true;
+        this._cancelWaiters.delete(onCancel);
+        resolve();
+      });
+    });
+  }
+
+  /**
+   * @param {'resume'|'retry'} mode resume：处理 pending / auth_expired；retry：重试 failed / share_offline / auth_expired
+   */
+  async run(mode = 'resume') {
+    if (this.state === 'running') return;
+    const wanted = mode === 'retry'
+      ? new Set(['failed', 'share_offline', 'auth_expired'])
+      : new Set(['pending', 'auth_expired']);
+    for (const f of this.files) {
+      if (wanted.has(f.status)) {
+        f.status = 'pending';
+        f.message = '';
+      }
+    }
+    for (const d of this.dirs) {
+      if (d.status !== 'success') {
+        d.status = 'pending';
+        d.message = '';
+      }
+    }
+    // 每次运行都重新列举：暂停期间用户可能换了账号重新登录，或在 115 里删改了目录
+    this.dirIds = new Map([['', this.targetCid]]);
+    this.listings = new Map();
+    this.state = 'running';
+    this.error = '';
+    this.cancelRequested = false;
+    this.emit();
+
+    try {
+      // 不用缓存的 user_id / userkey：暂停期间用户可能换了账号
+      await this.api.ensureLogin({ force: true });
+      this._checkAccount();
+      await this._prepare();
+      let first = true;
+      for (const f of this.files) {
+        if (f.status !== 'pending') continue;
+        this._checkCancel();
+        this._checkAccount();
+        if (!first && this.options.intervalMs > 0) await this._wait(this.options.intervalMs);
+        first = false;
+        this.current = f;
+        await this._uploadOne(f);
+        this.current = null;
+      }
+      this.state = 'done';
+    } catch (e) {
+      const f = this.current;
+      if (e instanceof CancelledError) {
+        if (f) {
+          f.status = 'pending';
+          f.message = '已取消';
+        }
+        this.state = 'cancelled';
+      } else if (e instanceof AuthExpiredError) {
+        if (f) {
+          f.status = 'auth_expired';
+          f.message = e.message;
+        }
+        this.state = 'paused';
+        this.error = e.message;
+      } else if (e instanceof AccountChangedError) {
+        if (f) {
+          f.status = 'pending';
+          f.message = '115 账号已切换，未处理';
+        }
+        this.state = 'error';
+        this.error = e.message;
+      } else {
+        if (f) {
+          f.status = 'failed';
+          f.message = errMessage(e);
+        }
+        this.state = 'error';
+        this.error = errMessage(e);
+      }
+      if (f) this.emit(f);
+    } finally {
+      this.current = null;
+      this.emit();
+    }
+  }
+
+  // ── 目录与去重 ─────────────────────────────────────────────────────────
+
+  async _listCached(cid) {
+    if (!this.listings.has(cid)) {
+      try {
+        this.listings.set(cid, await this.api.listDir(cid));
+      } finally {
+        await this._pace();
+      }
+    }
+    return this.listings.get(cid);
+  }
+
+  /**
+   * @param {boolean} [loose] 建目录被 115 拒绝（同名已存在）后的找回：精确名找不到时，再按去掉首尾空白的
+   *   名字找——115 可能规整了目录名（如去掉结尾空格），否则重跑时会一直「已存在却找不到」。
+   */
+  async _findDir(parentCid, name, loose = false) {
+    const entries = await this._listCached(parentCid);
+    let hit = entries.find((e) => e.isDir && e.name === name);
+    if (!hit && loose) {
+      const trimmed = name.trim();
+      hit = entries.find((e) => e.isDir && e.name.trim() === trimmed);
+    }
+    return hit ? hit.id : null;
+  }
+
+  /** DriveCat ensure_115_folder：先查后建；115 拒绝（多为 20004 同名已存在）再按列举找回。 */
+  async _ensureDir(path) {
+    if (this.dirIds.has(path)) return { id: this.dirIds.get(path), created: false };
+    const parentCid = this.dirIds.get(parentOf(path));
+    const name = baseName(path);
+    const found = await this._findDir(parentCid, name);
+    if (found) {
+      this.dirIds.set(path, found);
+      return { id: found, created: false };
+    }
+    let res;
+    try {
+      // 网络错误 / HTTP 错误在这里直接抛出：不当成「已存在」去反复列举
+      res = await this.api.mkdir(parentCid, name);
+    } finally {
+      await this._pace();
+    }
+    if (res.id) {
+      this.dirIds.set(path, res.id);
+      this.listings.set(res.id, []);
+      this.listings.get(parentCid).push({ id: res.id, name, isDir: true, size: 0, sha1: null });
+      this.stats.dirsCreated++;
+      return { id: res.id, created: true };
+    }
+    for (let attempt = 0; attempt < this.options.verifyAttempts; attempt++) {
+      if (attempt) await this._wait(this.options.verifyIntervalMs);
+      this.listings.delete(parentCid);
+      const again = await this._findDir(parentCid, name, true);
+      if (again) {
+        this.dirIds.set(path, again);
+        return { id: again, created: false };
+      }
+    }
+    const why = res.errno === MKDIR_EXISTS
+      ? '115 报同名目录已存在，但列举时找不到'
+      : `115：${res.error}${res.errno !== null ? `（错误码 ${res.errno}）` : ''}`;
+    throw new Error(`无法创建 115 目录：${path}（${why}）`);
+  }
+
+  async _prepare() {
+    const pendingFiles = this.files.filter((f) => f.status === 'pending');
+    const pendingDirs = this.dirs.filter((d) => d.status === 'pending');
+    const needed = new Set();
+    for (const f of pendingFiles) for (const a of ancestors(f.path)) needed.add(a);
+    for (const d of pendingDirs) {
+      for (const a of ancestors(d.path)) needed.add(a);
+      needed.add(d.path);
+    }
+    const sorted = [...needed]
+      .map((path) => ({ path, d: depth(path) }))
+      .sort((a, b) => a.d - b.d || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+      .map((x) => x.path);
+
+    const failedDirs = new Map();
+    const createdDirs = new Set();
+    for (const path of sorted) {
+      this._checkCancel();
+      const parent = parentOf(path);
+      if (failedDirs.has(parent)) {
+        failedDirs.set(path, failedDirs.get(parent));
+        continue;
+      }
+      try {
+        const { created } = await this._ensureDir(path);
+        if (created) createdDirs.add(path);
+      } catch (e) {
+        if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
+        await this._recheck();
+        failedDirs.set(path, `创建目录失败：${errMessage(e)}`);
+      }
+    }
+
+    for (const d of pendingDirs) {
+      if (failedDirs.has(d.path)) {
+        d.status = 'failed';
+        d.message = failedDirs.get(d.path);
+      } else {
+        d.status = 'success';
+        d.message = createdDirs.has(d.path) ? '已创建' : '已存在';
+      }
+      this.emit(d);
+    }
+
+    for (const f of pendingFiles) {
+      this._checkCancel();
+      const parent = parentOf(f.path);
+      if (failedDirs.has(parent)) {
+        f.status = 'failed';
+        f.message = failedDirs.get(parent);
+        this.emit(f);
+        continue;
+      }
+      let entries;
+      try {
+        entries = await this._listCached(this.dirIds.get(parent));
+      } catch (e) {
+        if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
+        await this._recheck();
+        f.status = 'failed';
+        f.message = `列举目标目录失败：${errMessage(e)}`;
+        this.emit(f);
+        continue;
+      }
+      const name = baseName(f.path);
+      if (entries.some((e) => !e.isDir && e.name === name && e.sha1 === f.item.sha1)) {
+        f.status = 'skipped';
+        f.message = '目标目录已有同名且 SHA1 相同的文件';
+        this.emit(f);
+      }
+    }
+  }
+
+  // ── 单文件秒传 ─────────────────────────────────────────────────────────
+
+  async _uploadOne(f) {
+    f.status = 'running';
+    f.message = '';
+    this.emit(f);
+    const backoffs = this.options.backoffsMs;
+    let retries = 0;
+    for (;;) {
+      const outcome = await this._attempt(f);
+      if (outcome.retry) {
+        if (retries < backoffs.length) {
+          const ms = backoffs[retries++];
+          f.message = `${outcome.message}，${ms / 1000}s 后重试（${retries}/${backoffs.length}）`;
+          this.emit(f);
+          await this._wait(ms);
+          continue;
+        }
+        f.status = 'failed';
+        f.message = `${outcome.message}，已重试 ${backoffs.length} 次`;
+      } else {
+        f.status = outcome.status;
+        f.message = outcome.message || '';
+        if (outcome.status === 'success') {
+          const cid = this.dirIds.get(parentOf(f.path));
+          const listing = this.listings.get(cid);
+          if (listing) listing.push({ id: '', name: baseName(f.path), isDir: false, size: f.item.size, sha1: f.item.sha1 });
+        }
+      }
+      this.emit(f);
+      return;
+    }
+  }
+
+  /** 一次完整握手（最多 maxRounds 次 initupload）。返回 {status,message} 或 {retry:true,message}。 */
+  async _attempt(f) {
+    const { item } = f;
+    const name = baseName(item.path);
+    const cid = this.dirIds.get(parentOf(item.path));
+    if (!name.trim()) return { status: 'failed', message: '文件名非法' };
+    let signKey = '';
+    let signValue = '';
+    for (let round = 1; round <= this.options.maxRounds; round++) {
+      this._checkCancel();
+      let res;
+      try {
+        this.stats.initCalls++;
+        res = await this.api.initUpload({ name, size: item.size, sha1: item.sha1, cid, signKey, signValue });
+      } catch (e) {
+        if (e instanceof AuthExpiredError) throw e;
+        // 响应解密/解析失败多半是凭证失效：复核一次（失效时抛 AuthExpiredError）
+        if (!(e instanceof Api115Error) || e.kind !== 'network') await this._recheck();
+        return { status: 'failed', message: errMessage(e) };
+      }
+      if (!res || typeof res !== 'object') {
+        await this._recheck();
+        return { status: 'failed', message: '115 秒传响应格式异常' };
+      }
+      const status = res.status;
+      if (status === 2) return { status: 'success', message: round > 1 ? '已通过二次校验' : '' };
+      if (status === 1) return { status: 'unavailable', message: '115 服务器上没有该文件（需要真实上传）' };
+      if (status === 7) {
+        const newKey = String(res.sign_key || '');
+        const check = String(res.sign_check || '');
+        const m = /^(\d+)-(\d+)$/.exec(check);
+        if (!newKey || !m) {
+          return { status: 'failed', message: `115 二次校验参数不完整：sign_check=${check}` };
+        }
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        // 闭区间必须落在文件内：0 ≤ start ≤ end < size（超出安全整数的也不接受）
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end >= item.size) {
+          return { status: 'failed', message: `115 二次校验区间不合法：sign_check=${check}，文件大小 ${item.size}` };
+        }
+        if (round === this.options.maxRounds) {
+          return { status: 'failed', message: `115 连续 ${round} 轮要求二次校验，已放弃` };
+        }
+        f.message = `二次校验 ${start}-${end}`;
+        this.emit(f);
+        const answer = await this._answer(item, start, end);
+        if (!answer.sha1) return answer;
+        signKey = newKey;
+        signValue = answer.sha1.toUpperCase();
+        continue;
+      }
+      await this._recheck();
+      const msg = String(res.statusmsg || res.error || res.message || '未知错误');
+      return { status: 'failed', message: `115 秒传失败(status=${status})：${msg}` };
+    }
+    return { status: 'failed', message: '握手未完成' };
+  }
+
+  async _answer(item, start, end) {
+    if (start === 0 && end === item.size - 1) {
+      this.stats.localAnswers++;
+      return { sha1: item.sha1 };
+    }
+    if (item.preid && start === 0 && end === PREID_END) {
+      this.stats.localAnswers++;
+      return { sha1: item.preid };
+    }
+    if (!this.relay || !this.share) {
+      return { status: 'failed', message: `115 要求校验区间 ${start}-${end}，旧格式链接没有分享方可以应答` };
+    }
+    const ts = Math.floor(this.now() / 1000);
+    const { shareId, authToken, macKey } = this.share;
+    const mac = await challengeMac(macKey, shareId, item.id, start, end, ts);
+    try {
+      this.stats.relayChallenges++;
+      const sha1 = await this.relay.challenge(shareId, authToken, { item_id: item.id, start, end, ts, mac });
+      return { sha1 };
+    } catch (e) {
+      if (!(e instanceof RelayError)) throw e;
+      if (e.code === 'share_offline') {
+        return { status: 'share_offline', message: '分享方当前不在线，无法应答 115 的区间校验' };
+      }
+      if (RETRYABLE_RELAY_CODES.has(e.code) || e.status === 504) {
+        return { retry: true, message: describeRelayError(e) };
+      }
+      return { status: 'failed', message: `区间校验失败：${describeRelayError(e)}` };
+    }
+  }
+}
+
+module.exports = {
+  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, DEFAULTS, parentOf, baseName, ancestors,
+};
+},
+"tree": function (module, exports, require) {
+'use strict';
+// 清单目录树 + 勾选模型（与 DOM 无关，便于测试）。
+// 叶子 = 文件，或没有任何子项的空目录；目录节点的勾选状态由叶子推导（全选 / 部分 / 未选）。
+
+function newDir(name, path, parent) {
+  return { name, path, parent, isDir: true, children: new Map(), leaves: [], selCount: 0, selSize: 0, size: 0, fileCount: 0 };
+}
+
+/** 建树（全程迭代、不递归：即便是没校验过的超深路径也不会爆栈）。 */
+function buildTree(manifest) {
+  const root = newDir('', '', null);
+  const dirs = new Map([['', root]]);
+
+  function dirNode(path) {
+    // 先往上找到最近的已有祖先，再自上而下补齐缺的目录
+    const missing = [];
+    let p = path;
+    while (!dirs.has(p)) {
+      missing.push(p);
+      const i = p.lastIndexOf('/');
+      p = i < 0 ? '' : p.slice(0, i);
+    }
+    let node = dirs.get(p);
+    for (let k = missing.length - 1; k >= 0; k--) {
+      const q = missing[k];
+      const child = newDir(q.slice(q.lastIndexOf('/') + 1), q, node);
+      node.children.set(child.name, child);
+      dirs.set(q, child);
+      node = child;
+    }
+    return node;
+  }
+
+  for (const item of manifest.items) {
+    const i = item.path.lastIndexOf('/');
+    const parent = dirNode(i < 0 ? '' : item.path.slice(0, i));
+    const name = item.path.slice(i + 1);
+    parent.children.set(name, {
+      name, path: item.path, parent, isDir: false, item, key: `i:${item.id}`, selected: false, size: item.size,
+    });
+  }
+  const emptyDirNodes = (manifest.empty_dirs || []).map((p) => dirNode(p));
+
+  const collator = typeof Intl !== 'undefined' ? new Intl.Collator('zh', { numeric: true }) : null;
+  const cmp = (a, b) => (collator ? collator.compare(a, b) : a < b ? -1 : a > b ? 1 : 0);
+
+  // 先序列出所有目录并排好子项；倒序处理即「子目录先于父目录」，叶子顺序与递归版一致
+  const order = [];
+  for (const stack = [root]; stack.length;) {
+    const node = stack.pop();
+    node.sorted = [...node.children.values()].sort((a, b) => (a.isDir === b.isDir ? cmp(a.name, b.name) : a.isDir ? -1 : 1));
+    order.push(node);
+    for (const kid of node.sorted) if (kid.isDir) stack.push(kid);
+  }
+  for (let k = order.length - 1; k >= 0; k--) {
+    const node = order[k];
+    for (const kid of node.sorted) {
+      if (kid.isDir) {
+        for (const leaf of kid.leaves) node.leaves.push(leaf);
+        node.size += kid.size;
+        node.fileCount += kid.fileCount;
+      } else {
+        node.leaves.push(kid);
+        node.size += kid.size;
+        node.fileCount += 1;
+      }
+    }
+    // 没有子项的目录（清单里的空目录）自身是叶子
+    if (!node.sorted.length && node !== root) {
+      node.key = `d:${node.path}`;
+      node.selected = false;
+      node.leaves.push(node);
+    }
+  }
+  const leafCount = root.leaves.length;
+  return { root, dirs, emptyDirNodes, leafCount };
+}
+
+class Selection {
+  constructor(tree) {
+    this.tree = tree;
+  }
+
+  _setLeaf(leaf, on) {
+    if (leaf.selected === on) return;
+    leaf.selected = on;
+    const delta = on ? 1 : -1;
+    const size = leaf.isDir ? 0 : leaf.size;
+    // 空目录叶子本身也是目录节点：它的 selCount 计入自己
+    for (let n = leaf.isDir ? leaf : leaf.parent; n; n = n.parent) {
+      n.selCount += delta;
+      n.selSize += delta * size;
+    }
+  }
+
+  set(node, on) {
+    if (node.isDir && node.leaves.length && node.leaves[0] !== node) {
+      for (const leaf of node.leaves) this._setLeaf(leaf, on);
+    } else {
+      this._setLeaf(node, on);
+    }
+  }
+
+  setAll(on) {
+    this.set(this.tree.root, on);
+  }
+
+  /** 'all' | 'some' | 'none' */
+  state(node) {
+    if (!node.isDir) return node.selected ? 'all' : 'none';
+    const total = node.leaves.length;
+    if (!total || node.selCount === 0) return 'none';
+    return node.selCount >= total ? 'all' : 'some';
+  }
+
+  selectedItems() {
+    return this.tree.root.leaves.filter((l) => !l.isDir && l.selected).map((l) => l.item);
+  }
+
+  selectedEmptyDirs() {
+    return this.tree.root.leaves.filter((l) => l.isDir && l.selected).map((l) => l.path);
+  }
+
+  summary() {
+    const items = this.selectedItems();
+    return { files: items.length, size: items.reduce((s, it) => s + it.size, 0), dirs: this.selectedEmptyDirs().length };
+  }
+}
+
+function formatSize(bytes) {
+  if (!Number.isFinite(bytes)) return '-';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return i === 0 ? `${v} B` : `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
+}
+
+module.exports = { buildTree, Selection, formatSize };
+},
+"ui": function (module, exports, require) {
+'use strict';
+// 115 页面上的浮动按钮 + 对话框（Shadow DOM 隔离样式）。
+// 清单里的文件名来自不可信的分享方：只用 textContent / 文本节点输出，绝不拼 innerHTML。
+
+const { parseShareInput, deriveKeys, rawKeyFromLink, decryptManifest, ManifestError } = require('./dc115');
+const { RelayClient, RelayError, describeRelayError, normalizeRelayBase } = require('./relay');
+const { Api115 } = require('./api115');
+const { ImportJob, STATUS_LABELS, DEFAULTS } = require('./runner');
+const { buildTree, Selection, formatSize } = require('./tree');
+
+const CSS = `
+:host { all: initial; }
+.fab { position: fixed; right: 24px; bottom: 96px; z-index: 2147483000; padding: 8px 14px; border: none;
+  border-radius: 18px; background: #2777f8; color: #fff; font: 13px/1.4 system-ui, sans-serif;
+  box-shadow: 0 2px 8px rgba(0,0,0,.25); cursor: pointer; }
+.fab:hover { background: #1a66e0; }
+.overlay { position: fixed; inset: 0; z-index: 2147483001; background: rgba(0,0,0,.35); display: flex;
+  align-items: center; justify-content: center; color: #222;
+  font: 13px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+.overlay[hidden] { display: none; }
+.dialog { width: min(780px, 94vw); max-height: 88vh; background: #fff; border-radius: 8px; display: flex;
+  flex-direction: column; box-shadow: 0 8px 32px rgba(0,0,0,.3); }
+.head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #eee; }
+.title { flex: 1; font-weight: 600; font-size: 15px; }
+.icon { border: none; background: none; font: inherit; cursor: pointer; color: #666; padding: 2px 6px; }
+.icon:hover { color: #000; }
+.body { padding: 12px 14px; overflow: auto; flex: 1; min-height: 120px; }
+.foot { display: flex; gap: 8px; justify-content: flex-end; align-items: center; padding: 10px 14px;
+  border-top: 1px solid #eee; flex-wrap: wrap; }
+.foot .spacer { flex: 1; }
+.btn { padding: 6px 14px; border: 1px solid #ccc; border-radius: 4px; background: #fff; cursor: pointer; font: inherit; }
+.btn.primary { background: #2777f8; border-color: #2777f8; color: #fff; }
+.btn:disabled { opacity: .5; cursor: default; }
+textarea, input.text { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid #ccc;
+  border-radius: 4px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+textarea { resize: vertical; }
+.field { display: block; margin: 10px 0; }
+.field > span { display: block; color: #555; margin-bottom: 4px; }
+.error { color: #d93025; margin: 8px 0; white-space: pre-wrap; word-break: break-all; }
+.warn { color: #8a4b00; background: #fff4e5; padding: 6px 8px; border-radius: 4px; margin: 6px 0; }
+.note { color: #888; font-size: 12px; margin-top: 8px; }
+.info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; color: #444; }
+.info b { font-weight: 600; }
+.tree { border: 1px solid #eee; border-radius: 4px; max-height: 44vh; overflow: auto; padding: 4px 0; }
+.row { display: flex; align-items: center; gap: 6px; padding: 2px 8px; white-space: nowrap; }
+.row:hover { background: #f5f8ff; }
+.caret { width: 14px; cursor: pointer; color: #888; user-select: none; text-align: center; flex: none; }
+.name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.size { color: #888; font-size: 12px; flex: none; }
+.target { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.target input.text { width: 220px; }
+.path { color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 120px; }
+.bar { height: 6px; background: #eee; border-radius: 3px; overflow: hidden; margin: 6px 0 10px; }
+.bar > div { height: 100%; background: #2777f8; width: 0; transition: width .2s; }
+.list { border: 1px solid #eee; border-radius: 4px; max-height: 48vh; overflow: auto; }
+.item { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 8px; border-bottom: 1px solid #f3f3f3; }
+.item .msg { grid-column: 1 / span 2; color: #888; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.item .msg:empty { display: none; }
+.badge { font-size: 12px; padding: 0 6px; border-radius: 8px; background: #eee; color: #555; white-space: nowrap; }
+.badge.success { background: #e6f4ea; color: #137333; }
+.badge.skipped, .badge.running { background: #e8f0fe; color: #1967d2; }
+.badge.unavailable { background: #f1f3f4; color: #5f6368; }
+.badge.share_offline, .badge.auth_expired { background: #fef7e0; color: #8a4b00; }
+.badge.failed { background: #fce8e6; color: #c5221f; }
+.summary { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+`;
+
+const LINK_ERRORS = {
+  empty: '请粘贴分享链接',
+  invalid_key: '链接不完整：缺少或损坏的密钥（# 之后的部分）',
+  invalid_share_id: '分享 ID 不正确',
+  invalid_relay: '链接里的 Relay 地址不正确',
+  not_a_share_link: '不是 dc115 分享链接',
+  unrecognized: '无法识别的链接：支持 https://…/s/…#k=…、dc115://… 和旧格式 115:// 行',
+};
+
+function linkErrorText(r) {
+  if (r.error === 'invalid_legacy_line') return `旧格式第 ${r.line} 行不正确，应为 115://路径|大小|sha1[|preid]`;
+  if (r.error === 'invalid_legacy_manifest') return r.message;
+  return LINK_ERRORS[r.error] || r.error;
+}
+
+function errText(e) {
+  if (e instanceof RelayError) return describeRelayError(e);
+  return e && e.message ? e.message : String(e);
+}
+
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else if (typeof v === 'boolean' || k === 'value') el[k] = v;
+      else el.setAttribute(k, String(v));
+    }
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(typeof c === 'string' || typeof c === 'number' ? String(c) : c);
+  }
+  return el;
+}
+
+function btn(label, onclick, cls = '') {
+  return h('button', { class: `btn ${cls}`.trim(), type: 'button', onclick }, label);
+}
+
+class App {
+  /**
+   * @param {object} deps
+   * @param {Function} deps.request GM 传输层
+   * @param {{get:(k:string,d:any)=>any, set:(k:string,v:any)=>void}} deps.settings
+   * @param {()=>string} [deps.getCurrentCid]
+   * @param {Api115} [deps.api] 测试时注入
+   */
+  constructor({ request, settings, getCurrentCid, api }) {
+    this.request = request;
+    this.settings = settings;
+    this.getCurrentCid = getCurrentCid || (() => '0');
+    this.api = api || new Api115({ request });
+    this.s = this._fresh();
+    this.view = 'input';
+    this._summaryQueued = false;
+    // 代号：每次开始 parse / unlock、每次换掉状态都 +1。异步步骤 await 回来后代号变了就放弃，
+    // 不把上一个链接的清单 / 密钥写进新链接的状态。
+    this._gen = 0;
+  }
+
+  _fresh() {
+    return {
+      inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
+      manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
+      targetCid: null, verifiedCid: null, starting: false, error: '',
+    };
+  }
+
+  /** 换成新的状态（丢弃当前链接 / 任务），并让进行中的异步步骤作废。 */
+  _reset(keep = {}) {
+    this._gen++;
+    this.s = { ...this._fresh(), ...keep };
+  }
+
+  /** 开始一个异步步骤：返回 stale()，await 之后调用，为 true 表示用户已经换了链接 / 状态。 */
+  _begin() {
+    const gen = ++this._gen;
+    const s = this.s;
+    return () => gen !== this._gen || s !== this.s;
+  }
+
+  /** 导入任务正在进行：离开 / 刷新页面会中断它。 */
+  isBusy() {
+    return !!(this.s.job && this.s.job.state === 'running');
+  }
+
+  /** window 的 beforeunload：任务进行中时让浏览器弹出「确定离开？」。 */
+  onBeforeUnload(ev) {
+    if (!this.isBusy()) return undefined;
+    const msg = '秒传导入任务正在进行，离开或刷新页面会中断任务';
+    ev.preventDefault();
+    ev.returnValue = msg; // 旧版 Chrome 需要设置 returnValue
+    return msg;
+  }
+
+  intervalMs() {
+    const v = Number(this.settings.get('intervalMs', DEFAULTS.intervalMs));
+    return Number.isFinite(v) && v >= 0 ? v : DEFAULTS.intervalMs;
+  }
+
+  // ── 外壳 ───────────────────────────────────────────────────────────────
+
+  mount() {
+    this.host = h('div', { id: 'dc115-rapid-host' });
+    const root = this.host.attachShadow({ mode: 'closed' });
+    this.fab = h('button', { class: 'fab', type: 'button', onclick: () => this.open() }, '秒传导入');
+    this.titleEl = h('div', { class: 'title' }, 'dc115 秒传导入');
+    this.bodyEl = h('div', { class: 'body' });
+    this.footEl = h('div', { class: 'foot' });
+    this.overlay = h('div', { class: 'overlay', hidden: true },
+      h('div', { class: 'dialog', role: 'dialog' },
+        h('div', { class: 'head' }, this.titleEl,
+          h('button', { class: 'icon', type: 'button', title: '设置', onclick: () => this.showSettings() }, '设置'),
+          h('button', { class: 'icon', type: 'button', title: '关闭', onclick: () => this.close() }, '×')),
+        this.bodyEl, this.footEl));
+    this.overlay.addEventListener('click', (ev) => {
+      if (ev.target === this.overlay) this.close();
+    });
+    root.append(h('style', { text: CSS }), this.fab, this.overlay);
+    (document.body || document.documentElement).append(this.host);
+  }
+
+  /**
+   * @param {object} [opts]
+   * @param {string} [opts.text] 要打开的链接（替换当前状态）
+   * @param {boolean} [opts.auto] 立即解析
+   * @param {boolean} [opts.fromHash] 链接来自页面地址 #dc115=…（任何网页都能构造）：连接 Relay 前先让用户确认
+   * @param {'settings'} [opts.view]
+   */
+  open(opts = {}) {
+    this.overlay.hidden = false;
+    if (opts.view === 'settings') return this.showSettings();
+    const job = this.s.job;
+    if (opts.text !== undefined) {
+      if (job && job.state === 'running') {
+        this.showProgress();
+        this.flash('当前导入任务还在进行，请等它结束（或取消）后再打开新的分享链接');
+        return undefined;
+      }
+      const left = job ? job.unfinishedCount() : 0;
+      if (left) {
+        const s = this.s;
+        return this.showConfirm('打开新的分享链接', [
+          `当前导入任务还有 ${left} 项没有完成（等待、失败、分享方离线或登录失效）。`,
+          '打开新的分享链接会放弃这个任务（已经导入到 115 的文件不受影响）。是否继续？',
+        ], {
+          cancel: '保留当前任务',
+          ok: '放弃并打开新链接',
+          onCancel: () => this.showProgress(),
+          onOk: () => (this.s === s ? this._openLink(opts) : undefined),
+        });
+      }
+      return this._openLink(opts);
+    }
+    if (this.s.job) return this.showProgress();
+    if (this.view === 'settings' || this.view === 'confirm') return this.showInput();
+    return this.render();
+  }
+
+  _openLink({ text, auto, fromHash }) {
+    this._reset({ inputText: text });
+    if (auto && fromHash) {
+      const host = this._relayHostFor(text);
+      if (host) {
+        const s = this.s;
+        return this.showConfirm('打开分享链接', [
+          `来自网页的分享链接，将连接 Relay：${host}，是否继续？`,
+          '只有确认后才会向这个地址发送请求。不认识这个地址请点“取消”。',
+        ], {
+          cancel: '取消',
+          ok: '继续',
+          onCancel: () => (this.s === s ? this.showInput() : undefined),
+          onOk: () => (this.s === s ? this.parse() : undefined),
+        });
+      }
+    }
+    this.showInput();
+    if (auto) return this.parse();
+    return undefined;
+  }
+
+  /** parse() 会连接的 Relay 主机；不会发请求（链接无效 / 旧格式 / 缺 Relay 地址）时返回 null。 */
+  _relayHostFor(text) {
+    const r = parseShareInput(text);
+    if (r.error || r.kind === 'legacy') return null;
+    const base = r.relay || this.settings.get('relayUrl', '');
+    if (!base) return null;
+    try {
+      return new URL(normalizeRelayBase(base)).host;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  showConfirm(title, lines, { ok, cancel, onOk, onCancel }) {
+    this.setView('confirm', title, lines.map((line) => h('div', { class: 'note' }, line)),
+      [btn(cancel, onCancel), btn(ok, onOk, 'primary')]);
+  }
+
+  close() {
+    this.overlay.hidden = true;
+  }
+
+  render() {
+    const views = {
+      input: () => this.showInput(), password: () => this.showPassword(), select: () => this.showSelect(),
+      progress: () => this.showProgress(), settings: () => this.showSettings(),
+    };
+    return (views[this.view] || views.input)();
+  }
+
+  setView(view, title, body, foot) {
+    this.view = view;
+    this.titleEl.textContent = title;
+    this.bodyEl.replaceChildren(...body.filter(Boolean));
+    this.footEl.replaceChildren(...foot.filter(Boolean));
+  }
+
+  flash(text) {
+    const el = h('div', { class: 'warn' }, text);
+    this.bodyEl.prepend(el);
+  }
+
+  showLoading(text) {
+    this.setView(this.view, this.titleEl.textContent, [h('div', { class: 'note' }, text)], []);
+  }
+
+  // ── 1. 输入链接 ────────────────────────────────────────────────────────
+
+  showInput(error) {
+    const ta = h('textarea', {
+      rows: 5,
+      placeholder: '粘贴分享链接，例如：\nhttps://relay.example.com/s/aB3k9Xm2Qp7Z#k=…\ndc115://aB3k9Xm2Qp7Z#…\n或旧格式（每行一条）：115://路径|大小|sha1[|preid]',
+    });
+    ta.value = this.s.inputText;
+    ta.addEventListener('input', () => {
+      this.s.inputText = ta.value;
+    });
+    let relayField = null;
+    if (this.s.needRelay) {
+      const input = h('input', { class: 'text', type: 'text', placeholder: 'https://relay.example.com' });
+      input.value = this.s.relayInput || this.settings.get('relayUrl', '') || '';
+      input.addEventListener('input', () => {
+        this.s.relayInput = input.value;
+      });
+      relayField = h('label', { class: 'field' }, h('span', {}, 'Relay 地址（此链接没有附带，可在“设置”里保存默认值）'), input);
+    }
+    const msg = error || this.s.error;
+    this.s.error = '';
+    this.setView('input', 'dc115 秒传导入', [
+      ta,
+      relayField,
+      msg ? h('div', { class: 'error' }, msg) : null,
+      h('div', { class: 'note' }, '链接里的密钥只在本页解密，不会发送给 Relay 或 115；Relay 只收到由它派生的鉴权令牌。'),
+    ], [btn('解析', () => this.parse(), 'primary')]);
+    setTimeout(() => ta.focus(), 0);
+  }
+
+  async parse() {
+    const stale = this._begin();
+    const s = this.s;
+    const r = parseShareInput(s.inputText);
+    if (r.error) return this.showInput(linkErrorText(r));
+    if (r.kind === 'legacy') {
+      s.legacy = true;
+      s.link = null;
+      s.manifest = r.manifest;
+      return this.showSelect();
+    }
+    s.legacy = false;
+    s.link = r;
+    const base = r.relay || s.relayInput || this.settings.get('relayUrl', '');
+    if (!base) {
+      s.needRelay = true;
+      return this.showInput('该链接没有附带 Relay 地址，请填写');
+    }
+    try {
+      s.relay = new RelayClient({ request: this.request, base });
+    } catch (e) {
+      s.needRelay = true;
+      return this.showInput(errText(e));
+    }
+    this.showLoading(`正在连接 Relay（${s.relay.host}）读取分享信息…`);
+    let meta;
+    try {
+      meta = await s.relay.meta(r.share_id);
+    } catch (e) {
+      if (stale()) return undefined;
+      return this.showInput(`读取分享信息失败：${errText(e)}`);
+    }
+    if (stale()) return undefined;
+    s.meta = meta;
+    if (meta.has_pwd) return this.showPassword();
+    return this.unlock('');
+  }
+
+  // ── 2. 提取码 ──────────────────────────────────────────────────────────
+
+  showPassword(error) {
+    const input = h('input', { class: 'text', type: 'password', placeholder: '提取码', autocomplete: 'off' });
+    const submit = () => this.unlock(input.value);
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') submit();
+    });
+    this.setView('password', '输入提取码', [
+      h('div', { class: 'info' }, h('span', {}, 'Relay：', h('b', {}, this.s.relay.host)), h('span', {}, `分享 ID：${this.s.link.share_id}`)),
+      h('label', { class: 'field' }, h('span', {}, '该分享设置了提取码（区分大小写）'), input),
+      error ? h('div', { class: 'error' }, error) : null,
+    ], [btn('返回', () => this.showInput()), btn('确定', submit, 'primary')]);
+    setTimeout(() => input.focus(), 0);
+  }
+
+  async unlock(pwd) {
+    const stale = this._begin();
+    const s = this.s;
+    const { link, relay } = s;
+    const hasPwd = !!(s.meta && s.meta.has_pwd);
+    this.showLoading('正在拉取并解密清单…');
+    try {
+      const keys = await deriveKeys(rawKeyFromLink(link), pwd);
+      if (stale()) return undefined;
+      const share = await relay.getShare(link.share_id, keys.authToken);
+      if (stale()) return undefined;
+      const manifest = await decryptManifest(keys.encKey, share.encrypted_manifest);
+      if (stale()) return undefined;
+      s.keys = keys;
+      s.manifest = manifest;
+      s.meta = { ...s.meta, ...share };
+      return this.showSelect();
+    } catch (e) {
+      if (stale()) return undefined;
+      if (e instanceof RelayError && e.code === 'invalid_auth_token') {
+        return hasPwd ? this.showPassword('提取码错误') : this.showInput('链接不完整或已失效（鉴权失败）');
+      }
+      if (e instanceof RelayError && e.code === 'too_many_attempts') {
+        return hasPwd ? this.showPassword(errText(e)) : this.showInput(errText(e));
+      }
+      if (e instanceof ManifestError && e.code === 'decrypt_failed' && hasPwd) return this.showPassword(e.message);
+      return this.showInput(errText(e));
+    }
+  }
+
+  // ── 3. 勾选 + 目标目录 ──────────────────────────────────────────────────
+
+  showSelect() {
+    const s = this.s;
+    if (!s.tree) {
+      s.tree = buildTree(s.manifest);
+      s.selection = new Selection(s.tree);
+      s.selection.setAll(true);
+      // 文件不多时默认全部展开，否则只展开第一层
+      const expandAll = s.tree.leafCount <= 200;
+      for (const [path, node] of s.tree.dirs) if (path && (expandAll || node.parent === s.tree.root)) s.expanded.add(path);
+    }
+    if (s.targetCid === null) s.targetCid = String(this.getCurrentCid() || '0');
+    const m = s.manifest;
+    const totalSize = m.items.reduce((acc, it) => acc + it.size, 0);
+
+    const info = h('div', { class: 'info' },
+      m.title ? h('span', {}, '标题：', h('b', {}, m.title)) : null,
+      h('span', {}, `${m.items.length} 个文件，${formatSize(totalSize)}`),
+      s.legacy ? h('span', {}, '旧格式（无 Relay）') : h('span', {}, 'Relay：', h('b', {}, s.relay.host)),
+      !s.legacy && s.meta ? h('span', {}, s.meta.online ? `分享方在线（${s.meta.online_providers || 1}）` : '分享方离线') : null);
+    const warns = [];
+    if (s.legacy) warns.push(h('div', { class: 'warn' }, '旧格式链接没有分享方应答：只有 115 直接秒传或可用本地信息（整文件 / preid）应答的文件能成功。'));
+    else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
+
+    this.treeEl = h('div', { class: 'tree' });
+    this.summaryEl = h('span', { class: 'note' });
+    this.renderTree();
+
+    const cidInput = h('input', { class: 'text', type: 'text', inputmode: 'numeric', title: '目标目录 cid（0 = 根目录）' });
+    cidInput.value = s.targetCid;
+    const pathEl = h('span', { class: 'path' });
+    const refreshPath = async () => {
+      const cid = cidInput.value.trim();
+      if (!/^\d+$/.test(cid)) {
+        pathEl.textContent = 'cid 只能是数字';
+        return;
+      }
+      s.targetCid = cid;
+      if (cid === '0') {
+        pathEl.textContent = '根目录';
+        return;
+      }
+      pathEl.textContent = '读取中…';
+      try {
+        const chain = await this.api.folderPath(cid);
+        s.verifiedCid = cid;
+        if (cidInput.value.trim() === cid) pathEl.textContent = `根目录/${chain.map((p) => p.name).join('/')}`;
+      } catch (e) {
+        if (s.verifiedCid === cid) s.verifiedCid = null;
+        if (cidInput.value.trim() === cid) pathEl.textContent = `（无法读取：${errText(e)}）`;
+      }
+    };
+    cidInput.addEventListener('change', refreshPath);
+    refreshPath();
+
+    this.setView('select', '选择要导入的文件', [
+      info, ...warns, this.treeEl,
+      h('div', { class: 'target' },
+        h('span', {}, '保存到 cid'), cidInput,
+        btn('当前目录', () => {
+          cidInput.value = String(this.getCurrentCid() || '0');
+          refreshPath();
+        }),
+        pathEl),
+    ], [
+      btn('全选', () => this.toggleAll(true)),
+      btn('全不选', () => this.toggleAll(false)),
+      this.summaryEl,
+      h('span', { class: 'spacer' }),
+      btn('返回', () => {
+        this._reset({ inputText: this.s.inputText });
+        this.showInput();
+      }),
+      btn('开始导入', () => this.startJob(cidInput.value.trim()), 'primary'),
+    ]);
+    this.updateSelSummary();
+  }
+
+  toggleAll(on) {
+    this.s.selection.setAll(on);
+    this.refreshChecks();
+  }
+
+  renderTree() {
+    const { tree, selection, expanded } = this.s;
+    this.checkRefs = [];
+    const rows = [];
+    // 用显式栈做先序遍历（不递归）；子项倒序入栈，出栈顺序就是显示顺序
+    const stack = [];
+    const pushKids = (node, level) => {
+      for (let i = node.sorted.length - 1; i >= 0; i--) stack.push([node.sorted[i], level]);
+    };
+    pushKids(tree.root, 0);
+    while (stack.length) {
+      const [kid, level] = stack.pop();
+      const cb = h('input', { type: 'checkbox' });
+      cb.addEventListener('change', () => {
+        selection.set(kid, cb.checked);
+        this.refreshChecks();
+      });
+      this.checkRefs.push([kid, cb]);
+      const isOpen = kid.isDir && expanded.has(kid.path);
+      const hasKids = kid.isDir && kid.sorted.length > 0;
+      const caret = h('span', { class: 'caret' }, hasKids ? (isOpen ? '▾' : '▸') : '');
+      if (hasKids) {
+        caret.addEventListener('click', () => {
+          if (expanded.has(kid.path)) expanded.delete(kid.path);
+          else expanded.add(kid.path);
+          const top = this.treeEl.scrollTop;
+          this.renderTree();
+          this.treeEl.scrollTop = top;
+        });
+      }
+      const label = kid.isDir
+        ? `${kid.name}/${hasKids ? '' : '（空目录）'}`
+        : kid.name;
+      rows.push(h('div', { class: 'row', style: `padding-left:${8 + level * 18}px` },
+        caret, cb, h('span', { class: 'name', title: kid.path }, label),
+        h('span', { class: 'size' }, kid.isDir ? (hasKids ? `${kid.fileCount} 个文件 · ${formatSize(kid.size)}` : '') : formatSize(kid.size))));
+      if (isOpen) pushKids(kid, level + 1);
+    }
+    this.treeEl.replaceChildren(...rows);
+    this.refreshChecks();
+  }
+
+  refreshChecks() {
+    const { selection } = this.s;
+    for (const [node, cb] of this.checkRefs || []) {
+      const st = selection.state(node);
+      cb.checked = st === 'all';
+      cb.indeterminate = st === 'some';
+    }
+    this.updateSelSummary();
+  }
+
+  updateSelSummary() {
+    if (!this.summaryEl || !this.s.selection) return;
+    const sum = this.s.selection.summary();
+    this.summaryEl.textContent = `已选 ${sum.files} 个文件（${formatSize(sum.size)}）${sum.dirs ? `，${sum.dirs} 个空目录` : ''}`;
+  }
+
+  async startJob(cid) {
+    const s = this.s;
+    if (s.starting || s.job) return undefined;
+    if (!/^\d+$/.test(cid)) return this.flash('目标目录 cid 只能是数字（0 = 根目录）');
+    const items = s.selection.selectedItems();
+    const emptyDirs = s.selection.selectedEmptyDirs();
+    if (!items.length && !emptyDirs.length) return this.flash('请至少勾选一个文件');
+    // 非根目录必须先确认它存在：115 列举不存在的 cid 时可能返回根目录，任务会误跑到根目录里
+    if (cid !== '0' && s.verifiedCid !== cid) {
+      s.starting = true;
+      try {
+        await this.api.folderPath(cid);
+        s.verifiedCid = cid;
+      } catch (e) {
+        if (this.s === s && this.view === 'select') {
+          this.flash(`无法确认目标目录 cid=${cid}：${errText(e)}。请检查 cid，或点“当前目录”`);
+        }
+        return undefined;
+      } finally {
+        s.starting = false;
+      }
+      if (this.s !== s || this.view !== 'select') return undefined;
+    }
+    s.targetCid = cid;
+    s.job = new ImportJob({
+      api: this.api,
+      relay: s.legacy ? null : s.relay,
+      share: s.legacy ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
+      manifest: s.manifest,
+      itemIds: items.map((it) => it.id),
+      emptyDirs,
+      targetCid: cid,
+      options: { intervalMs: this.intervalMs() },
+      onChange: (job, entry) => this.onJobChange(job, entry),
+    });
+    this.showProgress();
+    this.runJob('resume');
+    return undefined;
+  }
+
+  runJob(mode) {
+    const job = this.s.job;
+    job.run(mode).finally(() => {
+      this.updateFab();
+      if (this.view === 'progress') this.renderProgressFoot();
+    });
+    this.updateFab();
+  }
+
+  // ── 4. 进度 ────────────────────────────────────────────────────────────
+
+  showProgress() {
+    const job = this.s.job;
+    if (!job) return this.showInput();
+    this.rowMap = new Map();
+    const rows = [];
+    for (const entry of [...job.dirs, ...job.files]) {
+      const badge = h('span', { class: 'badge' });
+      const msg = h('div', { class: 'msg' });
+      const label = entry.type === 'dir' ? `${entry.path}/（空目录）` : entry.path;
+      rows.push(h('div', { class: 'item' }, h('span', { class: 'name', title: label }, label), badge, msg));
+      this.rowMap.set(entry, { badge, msg });
+      this.updateRow(entry);
+    }
+    this.progressSummary = h('div', { class: 'summary' });
+    this.progressBar = h('div');
+    this.progressState = h('div');
+    this.setView('progress', '导入进度', [
+      this.progressState,
+      h('div', { class: 'bar' }, this.progressBar),
+      this.progressSummary,
+      h('div', { class: 'list', style: 'margin-top:8px' }, rows),
+    ], []);
+    this.renderProgressHead();
+    this.renderProgressFoot();
+    return undefined;
+  }
+
+  updateRow(entry) {
+    const refs = this.rowMap && this.rowMap.get(entry);
+    if (!refs) return;
+    refs.badge.className = `badge ${entry.status}`;
+    refs.badge.textContent = STATUS_LABELS[entry.status] || entry.status;
+    refs.msg.textContent = entry.message || '';
+  }
+
+  onJobChange(job, entry) {
+    if (job !== this.s.job) return;
+    if (this.view === 'progress' && entry) this.updateRow(entry);
+    if (this._summaryQueued) return;
+    this._summaryQueued = true;
+    const flush = () => {
+      this._summaryQueued = false;
+      this.updateFab();
+      if (this.view === 'progress' && this.s.job === job) {
+        this.renderProgressHead();
+        if (!entry) this.renderProgressFoot();
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
+    else setTimeout(flush, 16);
+  }
+
+  renderProgressHead() {
+    const job = this.s.job;
+    const c = job.counts();
+    const done = c.total - c.pending - c.running;
+    this.progressBar.style.width = `${c.total ? Math.round((done / c.total) * 100) : 100}%`;
+    const parts = [`共 ${c.total} 个文件`];
+    for (const key of ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired', 'pending']) {
+      if (c[key]) parts.push(`${STATUS_LABELS[key]} ${c[key]}`);
+    }
+    if (job.dirs.length) parts.push(`空目录 ${job.dirs.filter((d) => d.status === 'success').length}/${job.dirs.length}`);
+    this.progressSummary.replaceChildren(...parts.map((p) => h('span', {}, p)));
+    const stateText = {
+      idle: '准备中…',
+      running: job.cancelRequested ? '正在取消…' : `进行中（${done}/${c.total}）`,
+      done: '已完成。刷新 115 页面即可看到导入的文件。',
+      cancelled: '已取消，可点“继续”接着处理剩余文件。',
+      paused: `已暂停：${job.error}`,
+      error: `出错停止：${job.error}`,
+    }[job.state] || job.state;
+    this.progressState.className = job.state === 'paused' || job.state === 'error' ? 'warn' : 'note';
+    this.progressState.textContent = stateText;
+  }
+
+  renderProgressFoot() {
+    const job = this.s.job;
+    if (!job) return;
+    const c = job.counts();
+    const buttons = [];
+    if (job.state === 'running') {
+      buttons.push(btn('取消', () => job.cancel()));
+    } else {
+      if (c.pending || c.auth_expired) buttons.push(btn('继续', () => this.runJob('resume'), 'primary'));
+      if (c.failed || c.share_offline || c.auth_expired) buttons.push(btn('重试失败项', () => this.runJob('retry')));
+      buttons.push(btn('新的导入', () => {
+        this._reset();
+        this.updateFab();
+        this.showInput();
+      }));
+      buttons.push(btn('关闭', () => this.close()));
+    }
+    this.footEl.replaceChildren(...buttons);
+    this.renderProgressHead();
+  }
+
+  updateFab() {
+    const job = this.s.job;
+    if (job && job.state === 'running') {
+      const c = job.counts();
+      this.fab.textContent = `秒传中 ${c.total - c.pending - c.running}/${c.total}`;
+    } else if (job && job.state === 'paused') {
+      this.fab.textContent = '秒传已暂停';
+    } else {
+      this.fab.textContent = '秒传导入';
+    }
+  }
+
+  // ── 设置 ───────────────────────────────────────────────────────────────
+
+  showSettings() {
+    const back = this.view === 'settings' ? 'input' : this.view;
+    const relay = h('input', { class: 'text', type: 'text', placeholder: '留空 = 不使用默认 Relay' });
+    relay.value = this.settings.get('relayUrl', '') || '';
+    const interval = h('input', { class: 'text', type: 'number', min: '0', step: '100' });
+    interval.value = String(this.intervalMs());
+    const errorEl = h('div', { class: 'error' });
+    const save = () => {
+      let base = '';
+      if (relay.value.trim()) {
+        try {
+          base = normalizeRelayBase(relay.value);
+        } catch (e) {
+          errorEl.textContent = e.message;
+          return;
+        }
+      }
+      const ms = Number(interval.value);
+      if (!Number.isFinite(ms) || ms < 0 || ms > 600000) {
+        errorEl.textContent = '文件间隔必须是 0 ~ 600000 之间的毫秒数';
+        return;
+      }
+      this.settings.set('relayUrl', base);
+      this.settings.set('intervalMs', Math.round(ms));
+      this.view = back;
+      this.render();
+    };
+    this.setView('settings', '设置', [
+      h('label', { class: 'field' }, h('span', {}, '默认 Relay 地址（dc115:// 链接没有 ?r= 时使用）'), relay),
+      h('label', { class: 'field' }, h('span', {}, '文件间隔（毫秒，默认 500）'), interval),
+      errorEl,
+      h('div', { class: 'note' }, '设置保存在油猴脚本存储里（GM_setValue），不会上传。'),
+    ], [btn('返回', () => {
+      this.view = back;
+      this.render();
+    }), btn('保存', save, 'primary')]);
+  }
+}
+
+module.exports = { App, linkErrorText, h };
+},
+};
+var __cache = {};
+function __require(id) {
+  var key = String(id).replace(/^\.\//, '').replace(/\.js$/, '');
+  if (__cache[key]) return __cache[key].exports;
+  var def = __defs[key];
+  if (!def) throw new Error('dc115: module not found: ' + id);
+  var module = { exports: {} };
+  __cache[key] = module;
+  def.call(module.exports, module, module.exports, __require);
+  return module.exports;
+}
+__require('main').boot();
+})();
