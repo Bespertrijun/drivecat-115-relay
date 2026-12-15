@@ -41,11 +41,12 @@ const (
 
 // wsSession is one provider WebSocket connection.
 type wsSession struct {
-	s        *Server
-	wc       *websocket.Conn
-	conn     *hub.Conn
-	log      *slog.Logger
-	regLimit *ratelimit.Bucket
+	s          *Server
+	wc         *websocket.Conn
+	conn       *hub.Conn
+	log        *slog.Logger
+	regLimit   *ratelimit.Bucket
+	groupLimit *ratelimit.Bucket // group_auth / group_register / group_unregister
 
 	// lastSeen is when the last inbound frame (data, ping or pong) arrived,
 	// as nanoseconds since started (monotonic).
@@ -99,7 +100,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.wsWG.Add(1)
 	defer s.wsWG.Done()
 
-	ss := &wsSession{s: s, started: time.Now(), regLimit: ratelimit.NewBucket(registerPerSec, registerBurst, s.now)}
+	ss := &wsSession{s: s, started: time.Now(), regLimit: ratelimit.NewBucket(registerPerSec, registerBurst, s.now),
+		groupLimit: ratelimit.NewBucket(groupFramePerSec, groupFrameBurst, s.now)}
 	wc, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		// Providers authenticate per share with owner_secret inside the
 		// protocol, not with cookies, so cross-origin handshakes are harmless.
@@ -268,6 +270,9 @@ func (ss *wsSession) handleFrame(ctx context.Context, data []byte) {
 	case "challenge_result":
 		ss.handleResult(f)
 	default:
+		if ss.handleGroupFrame(ctx, typ, f) {
+			return
+		}
 		ss.log.Debug("ignoring unknown frame type", "type", truncateRunes(typ, 32))
 	}
 }

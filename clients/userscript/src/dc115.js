@@ -1,8 +1,9 @@
 'use strict';
-// dc115-v1 协议（PROTOCOL.md §1–§3、§4.5 challenge mac）：链接解析、密钥派生、清单解密与校验。
-// 参考实现：testdata/gen_vectors.py。key / enc_key / mac_key / 提取码只在本地使用，不外发。
+// dc115-v1 协议（PROTOCOL.md §1–§3、§4.5 challenge mac）：链接解析、密钥派生、清单解密与校验；
+// 以及群组单帖交接（GROUPS_PROTOCOL.md §4–§6、§8）：交接载荷解码、封包解密、帖子清单 / 卡片校验、群 challenge mac。
+// 参考实现：testdata/gen_vectors.py。key / enc_key / mac_key / 提取码 / 帖子密钥只在本地使用，不外发。
 
-const { utf8Encode, utf8Decode, toHex, b64Decode, b64uDecode, concatBytes } = require('./bytes');
+const { utf8Encode, utf8Decode, toHex, b64Decode, b64uDecode, b64uDecodeStrict, concatBytes } = require('./bytes');
 const { sha256, hmacSha256Hex, hkdfSha256, aesGcmDecrypt } = require('./digest');
 
 const SALT = utf8Encode('dc115-salt-v1');
@@ -211,7 +212,7 @@ function rawKeyFromLink(link) {
 
 // ── 清单（§3） ─────────────────────────────────────────────────────────
 
-async function gunzip(bytes, maxOut) {
+async function gunzip(bytes, maxOut, label = '清单') {
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
   const reader = stream.getReader();
   const chunks = [];
@@ -222,36 +223,57 @@ async function gunzip(bytes, maxOut) {
     total += value.length;
     if (total > maxOut) {
       await reader.cancel().catch(() => {});
-      throw new ManifestError('too_large', '清单解压后过大');
+      throw new ManifestError('too_large', `${label}解压后过大`);
     }
     chunks.push(value);
   }
   return concatBytes(...chunks);
 }
 
-async function decryptManifest(encKey, encryptedManifest) {
+function formatLimit(bytes) {
+  return bytes % 1048576 === 0 ? `${bytes / 1048576} MiB` : `${bytes / 1024} KiB`;
+}
+
+/**
+ * 打开封包 b64std(0x01 || nonce(12) || AES-256-GCM(key, nonce, gzip(json), aad))，返回 JSON.parse 的结果。
+ * dc115-v1 清单（§3.2）与群组各类密文（GROUPS_PROTOCOL.md §4）共用：解码后 > 29 字节、首字节 0x01、
+ * 不超过 maxPayload；边解压边限长（maxPlain）。
+ * @param {object} o
+ * @param {string} o.label 错误信息里的对象名（如「清单」「帖子卡片」）
+ * @param {string} o.decryptFailed 解密失败（tag 不符）时的说明
+ * @param {boolean} [o.keepBom] 解压后的文本保留开头的 BOM（JSON.parse 会拒绝它，与 Python json.loads 一致）
+ */
+async function openEnvelope(key, text, aad, { maxPayload, maxPlain, label, decryptFailed, keepBom = false }) {
   let payload;
   try {
-    payload = b64Decode(encryptedManifest);
+    payload = b64Decode(text);
   } catch (e) {
-    throw new ManifestError('bad_payload', '清单密文不是合法的 Base64');
+    throw new ManifestError('bad_payload', `${label}密文不是合法的 Base64`);
   }
-  if (payload.length > MAX_PAYLOAD) throw new ManifestError('bad_payload', '清单密文超过 2 MiB');
-  if (payload.length <= MIN_PAYLOAD) throw new ManifestError('bad_payload', '清单密文过短');
-  if (payload[0] !== 0x01) throw new ManifestError('bad_payload', `不支持的清单封包版本 ${payload[0]}`);
+  if (payload.length > maxPayload) throw new ManifestError('bad_payload', `${label}密文超过 ${formatLimit(maxPayload)}`);
+  if (payload.length <= MIN_PAYLOAD) throw new ManifestError('bad_payload', `${label}密文过短`);
+  if (payload[0] !== 0x01) throw new ManifestError('bad_payload', `不支持的${label}封包版本 ${payload[0]}`);
   let gz;
   try {
-    gz = await aesGcmDecrypt(encKey, payload.subarray(1, 13), payload.subarray(13), AAD);
+    gz = await aesGcmDecrypt(key, payload.subarray(1, 13), payload.subarray(13), aad);
   } catch (e) {
-    throw new ManifestError('decrypt_failed', '解密失败：链接不完整或提取码错误');
+    throw new ManifestError('decrypt_failed', decryptFailed);
   }
-  let obj;
   try {
-    obj = JSON.parse(utf8Decode(await gunzip(gz, MAX_JSON_BYTES)));
+    return JSON.parse(utf8Decode(await gunzip(gz, maxPlain, label), keepBom));
   } catch (e) {
     if (e instanceof ManifestError) throw e;
-    throw new ManifestError('bad_manifest', `清单无法解析：${e.message}`);
+    throw new ManifestError('bad_manifest', `${label}无法解析：${e.message}`);
   }
+}
+
+async function decryptManifest(encKey, encryptedManifest) {
+  const obj = await openEnvelope(encKey, encryptedManifest, AAD, {
+    maxPayload: MAX_PAYLOAD,
+    maxPlain: MAX_JSON_BYTES,
+    label: '清单',
+    decryptFailed: '解密失败：链接不完整或提取码错误',
+  });
   return validateManifest(obj);
 }
 
@@ -356,8 +378,179 @@ function challengeMac(macKey, shareId, itemId, start, end, ts) {
   return hmacSha256Hex(macKey, `dc115-challenge-v1|${shareId}|${itemId}|${start}|${end}|${ts}`);
 }
 
+// ── 群组单帖交接（GROUPS_PROTOCOL.md §4–§6、§8） ─────────────────────────
+// 油猴脚本只拿到单帖级的 post_enc_key / post_mac_key 与短期 handoff_token（§8），不接触 group_key。
+
+const GROUP_ID_RE = /^[A-Za-z0-9]{12}$/; // group_id / post_id / member_id（§1）
+const HANDOFF_TOKEN_RE = /^[A-Za-z0-9_.-]{1,512}$/;
+const MAX_HANDOFF_BYTES = 4096; // 交接 JSON 上限（与 gen_vectors.decode_handoff 一致）
+const ITEM_ID_RE = /^[1-9][0-9]{0,9}$/;
+const MAX_ITEM_ID = 2147483647;
+// §4：各类密文的（解码后封包上限, 解压后上限）
+const SEAL_LIMITS = Object.freeze({
+  profile: [64 << 10, 256 << 10],
+  member: [16 << 10, 64 << 10],
+  card: [32 << 10, 128 << 10],
+  manifest: [MAX_PAYLOAD, MAX_JSON_BYTES],
+  cmd: [16 << 10, 64 << 10],
+  reply: [16 << 10, 64 << 10],
+  bind: [8 << 10, 32 << 10],
+});
+const SEAL_LABELS = Object.freeze({
+  profile: '群资料', member: '成员资料', card: '帖子卡片', manifest: '帖子清单', cmd: '远程指令', reply: '指令回执', bind: '绑定码',
+});
+
+function validGroupId(text) {
+  return typeof text === 'string' && GROUP_ID_RE.test(text);
+}
+
+/** §5.4：items[].id 必须是规范十进制整数 1~2147483647（无前导零、正负号、空白）。 */
+function validItemId(text) {
+  return typeof text === 'string' && ITEM_ID_RE.test(text) && Number(text) <= MAX_ITEM_ID;
+}
+
+/**
+ * §8：解码 `#dc115g=` 之后的交接载荷 b64u(紧凑 JSON {"v":1,"r","g","p","t","ek","mk"})。严格校验：
+ * b64u 无填充且规范、v 是整数 1、r 是规范化的 Relay origin（scheme 小写、无结尾 /）、g / p 为 12 位 [A-Za-z0-9]、
+ * t 只含 [A-Za-z0-9_.-] 且 ≤ 512、ek / mk 恰好 32 字节。任何一项不合法都返回 {error: 'invalid_handoff'}（不区分原因）。
+ * 成功结果对应 testdata/group_vectors.json 的 handoff_decode[].expected，只是两把密钥是字节而不是 hex。
+ */
+function decodeHandoff(text) {
+  const bad = { error: 'invalid_handoff' };
+  if (typeof text !== 'string' || text.length > Math.ceil((MAX_HANDOFF_BYTES * 4) / 3)) return bad;
+  let d;
+  try {
+    const raw = b64uDecodeStrict(text);
+    if (!raw.length || raw.length > MAX_HANDOFF_BYTES) return bad;
+    d = JSON.parse(utf8Decode(raw, true));
+  } catch (e) {
+    return bad;
+  }
+  if (!isPlainObject(d) || d.v !== 1) return bad;
+  const { r, g, p, t } = d;
+  if (typeof r !== 'string' || !validRelayUrl(r) || r !== canonicalRelay(r)) return bad;
+  if (!validGroupId(g) || !validGroupId(p)) return bad;
+  if (typeof t !== 'string' || !HANDOFF_TOKEN_RE.test(t)) return bad;
+  let encKey;
+  let macKey;
+  try {
+    encKey = b64uDecodeStrict(d.ek, 32);
+    macKey = b64uDecodeStrict(d.mk, 32);
+  } catch (e) {
+    return bad;
+  }
+  return { relay: r, group_id: g, post_id: p, handoff_token: t, enc_key: encKey, mac_key: macKey };
+}
+
+/**
+ * §4：打开群组密文 b64std(0x01 || nonce || AES-256-GCM(key, nonce, gzip(json), aad))，返回 JSON.parse 的结果
+ * （明文结构由调用方另行校验）。封包与解压上限按 kind 取 SEAL_LIMITS；解密失败不回退去尝试别的 AAD。
+ * @param {keyof SEAL_LIMITS} kind
+ * @param {string} aad 例如 `dc115-g-manifest-v1|{gid}|{pid}|{author}|{revision}`
+ */
+async function openSealed(kind, key, sealed, aad) {
+  const limits = SEAL_LIMITS[kind];
+  if (!limits) throw new Error(`unknown sealed kind: ${kind}`);
+  const label = SEAL_LABELS[kind];
+  return openEnvelope(key, sealed, utf8Encode(aad), {
+    maxPayload: limits[0],
+    maxPlain: limits[1],
+    label,
+    decryptFailed: `${label}解密失败：交接链接里的密钥不对，或数据已被篡改`,
+    keepBom: true,
+  });
+}
+
+/** §5.4：完全按 dc115-v1 §3.1 校验，另外 items[].id 必须是规范十进制 1~2147483647。返回规范化副本。 */
+function validateGroupManifest(m) {
+  const out = validateManifest(m);
+  for (const [idx, it] of out.items.entries()) {
+    if (!validItemId(it.id)) {
+      throw new ManifestError('invalid_manifest', `清单不合法：items[${idx}].id 必须是 1~2147483647 的规范十进制整数`);
+    }
+  }
+  return out;
+}
+
+/** 字符串、不含 \x00、码点数在 [lo, hi] 内（gen_vectors._text_ok）。 */
+function textOk(value, lo, hi) {
+  return typeof value === 'string' && !value.includes('\x00') && !tooLong(value, hi) && (lo <= 0 || codePoints(value) >= lo);
+}
+
+function intIn(value, lo, hi) {
+  return Number.isSafeInteger(value) && value >= lo && value <= hi;
+}
+
+/**
+ * §5.3 帖子卡片校验（判定与 gen_vectors.validate_card 一致），不合法抛 ManifestError('invalid_card')；
+ * 合法时返回规范化副本（未知字段丢弃）。
+ */
+function validateCard(c) {
+  const fail = (msg) => {
+    throw new ManifestError('invalid_card', `帖子卡片不合法：${msg}`);
+  };
+  if (!isPlainObject(c) || c.v !== 1) fail('v 必须是整数 1');
+  if (!textOk(c.title, 1, 200)) fail('title 必须是 1~200 个字符');
+  if (!textOk(c.description, 0, 4000)) fail('description 最多 4000 个字符');
+  if (!Array.isArray(c.tags) || c.tags.length > 16) fail('tags 必须是最多 16 项的数组');
+  const seen = new Set();
+  for (const [idx, tag] of c.tags.entries()) {
+    // 1~32 个字符、不含 ","、两端没有 ASCII 空白（接收方不做规范化）、互不重复（区分大小写）
+    if (!textOk(tag, 1, 32) || tag.includes(',') || tag !== asciiStrip(tag) || seen.has(tag)) fail(`tags[${idx}] 不合法`);
+    seen.add(tag);
+  }
+  if (!intIn(c.file_count, 1, MAX_ITEMS)) fail(`file_count 必须是 1~${MAX_ITEMS} 的整数`);
+  if (!intIn(c.total_size, 0, Number.MAX_SAFE_INTEGER)) fail('total_size 必须是 0 ~ 2^53−1 的整数');
+  if (typeof c.is_series !== 'boolean') fail('is_series 必须是布尔值');
+  if (!textOk(c.change_summary, 0, 500)) fail('change_summary 最多 500 个字符');
+  if (!intIn(c.created_at, 0, Number.MAX_SAFE_INTEGER) || !intIn(c.updated_at, 0, Number.MAX_SAFE_INTEGER)
+    || c.created_at > c.updated_at) {
+    fail('created_at / updated_at 必须是整数且 created_at ≤ updated_at');
+  }
+  return {
+    v: 1, title: c.title, description: c.description, tags: [...c.tags], file_count: c.file_count, total_size: c.total_size,
+    is_series: c.is_series, change_summary: c.change_summary, created_at: c.created_at, updated_at: c.updated_at,
+  };
+}
+
+/**
+ * §5.3：卡片的 file_count / total_size 必须与同版本清单一致。
+ * （各 size ≤ 2^53−1：真实总和不超过安全整数时浮点累加是精确的，超过时累加结果 ≥ 2^53，必然不等。）
+ */
+function cardMatchesManifest(card, manifest) {
+  return card.file_count === manifest.items.length
+    && card.total_size === manifest.items.reduce((acc, it) => acc + it.size, 0);
+}
+
+/**
+ * 解密并校验 GET /v1/groups/{gid}/posts/{pid} 返回的卡片与清单（§4、§5.3、§5.4）。
+ * AAD 里的作者与 revision 取自 Relay 的响应：Relay 改不了它们（AAD 不符即解密失败），
+ * 但仍可能整体返回一个旧版本（§4 防回滚由调用方比对本机见过的最高 revision）。
+ * @returns {Promise<{card: object, manifest: object}>}
+ */
+async function openGroupPost(encKey, { groupId, postId, authorMemberId, revision, encryptedCard, encryptedManifest }) {
+  if (!validGroupId(groupId) || !validGroupId(postId) || !validGroupId(authorMemberId)
+    || !Number.isSafeInteger(revision) || revision < 1) {
+    throw new ManifestError('bad_payload', '帖子信息不完整（群 / 帖子 / 作者 ID 或版本号不合法）');
+  }
+  const ctx = `${groupId}|${postId}|${authorMemberId}|${revision}`;
+  const card = validateCard(await openSealed('card', encKey, encryptedCard, `dc115-g-card-v1|${ctx}`));
+  const manifest = validateGroupManifest(await openSealed('manifest', encKey, encryptedManifest, `dc115-g-manifest-v1|${ctx}`));
+  if (!cardMatchesManifest(card, manifest)) {
+    throw new ManifestError('invalid_card', '帖子卡片不合法：file_count / total_size 与清单不一致');
+  }
+  return { card, manifest };
+}
+
+/** §6：mac = hex_lower(HMAC-SHA256(post_mac_key, "dc115-g-challenge-v1|{gid}|{pid}|{item_id}|{start}|{end}|{ts}"))。 */
+function groupChallengeMac(postMacKey, groupId, postId, itemId, start, end, ts) {
+  return hmacSha256Hex(postMacKey, `dc115-g-challenge-v1|${groupId}|${postId}|${itemId}|${start}|${end}|${ts}`);
+}
+
 module.exports = {
-  SHA1_RE, PREID_END, ManifestError, MAX_JSON_BYTES,
+  SHA1_RE, PREID_END, ManifestError, MAX_JSON_BYTES, SEAL_LIMITS,
   asciiStrip, parseLink, parseLegacyLines, parseShareInput,
   deriveKeys, rawKeyFromLink, decryptManifest, validateManifest, challengeMac,
+  validGroupId, validItemId, decodeHandoff, openSealed, validateGroupManifest, validateCard, cardMatchesManifest,
+  openGroupPost, groupChallengeMac,
 };

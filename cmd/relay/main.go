@@ -87,6 +87,14 @@ func run(cfg config.Config, log *slog.Logger) error {
 	}
 	log.Info("relay listening", "addr", ln.Addr().String(), "db", cfg.DBPath,
 		"trust_proxy_header", cfg.TrustProxyHeader, "challenge_timeout", cfg.ChallengeTimeout.String())
+	switch cfg.GroupCreateMode() {
+	case config.GroupCreateDisabled:
+		log.Info("group creation disabled: set GROUP_CREATE_TOKEN (or ALLOW_OPEN_GROUP_CREATE=true) to allow POST /v1/groups")
+	case config.GroupCreateOpen:
+		log.Warn("group creation is open to anyone (ALLOW_OPEN_GROUP_CREATE=true); it is only rate limited per IP")
+	default:
+		log.Info("group creation requires the X-Group-Create-Token header")
+	}
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpSrv.Serve(ln) }()

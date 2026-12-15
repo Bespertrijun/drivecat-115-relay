@@ -491,6 +491,19 @@ test('legacy (no relay): fast paths still work, other ranges fail clearly', asyn
   assert.equal(t.relay.calls.length, 0);
 });
 
+test('v1 relay auth errors stay per file (the run-wide stop is group-only)', async () => {
+  const items = [item('1', 'a.mkv'), item('2', 'b.mkv')];
+  const t = await setup(items);
+  for (const it of items) t.fake.behave(it.sha1, { mode: 'challenge', range: [10, 20000], expect: 'x' });
+  t.relay.always('1', { status: 403, error: 'invalid_auth_token' });
+  t.relay.always('2', { status: 403, error: 'invalid_auth_token' });
+  await t.job.run();
+  assert.deepEqual(t.status(), { 'a.mkv': 'failed', 'b.mkv': 'failed' });
+  assert.equal(t.relay.challenges.length, 2);
+  assert.match(t.job.files[0].message, /提取码错误或链接不完整/);
+  assert.equal(t.job.relayBlocked, null);
+});
+
 test('itemIds selects a subset; interval option is honoured', async () => {
   const items = [item('1', 'a.mkv'), item('2', 'b.mkv'), item('3', 'c.mkv')];
   const t = await setup(items, { options: { intervalMs: 1200 } });

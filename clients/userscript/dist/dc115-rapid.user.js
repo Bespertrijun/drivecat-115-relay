@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         dc115 秒传导入（115 网页版）
 // @namespace    dc115-rapid
-// @version      0.1.0
-// @description  在 115 网页上接收 dc115-v1 分享链接，用自己的 115 账号秒传到当前目录（无需安装 DriveCat）
+// @version      0.2.0
+// @description  在 115 网页上接收 dc115-v1 分享链接与 dc115 群组网页交接的单帖秒存，用自己的 115 账号秒传到当前目录（无需安装 DriveCat）
 // @author       Bespertrijun
 // @license      Apache-2.0
 // @homepageURL  https://github.com/Bespertrijun/drivecat-115-relay
@@ -526,9 +526,13 @@ function utf8Encode(text) {
   return new TextEncoder().encode(text);
 }
 
-/** 严格 UTF-8 解码（非法字节抛错，与 Python bytes.decode('utf-8') 一致）。 */
-function utf8Decode(bytes) {
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+/**
+ * 严格 UTF-8 解码（非法字节抛错，与 Python bytes.decode('utf-8') 一致）。
+ * @param {boolean} [keepBom] 保留开头的 BOM（U+FEFF）。TextDecoder 默认会悄悄去掉它；保留后 JSON.parse
+ *   会拒绝 BOM 开头的文本，与 Python json.loads 一致。
+ */
+function utf8Decode(bytes, keepBom = false) {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: keepBom }).decode(bytes);
 }
 
 function toHex(bytes) {
@@ -608,6 +612,21 @@ function b64uDecode(text) {
   return decode64(text.replace(/=+$/, ''), URL_LOOKUP);
 }
 
+/**
+ * 严格的无填充 Base64URL 解码（GROUPS_PROTOCOL.md §0）：只允许字母表字符、不得带 = 填充、
+ * 必须是规范编码（末尾多余的比特为 0，即重新编码后与输入逐字符相同）。不合法抛错。
+ * @param {number} [length] 要求解码后恰好这么多字节
+ */
+function b64uDecodeStrict(text, length) {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) {
+    throw new Error('invalid base64url');
+  }
+  const raw = decode64(text, URL_LOOKUP);
+  if (b64uEncode(raw) !== text) throw new Error('non-canonical base64url');
+  if (length !== undefined && raw.length !== length) throw new Error('unexpected base64url length');
+  return raw;
+}
+
 function concatBytes(...parts) {
   let total = 0;
   for (const p of parts) total += p.length;
@@ -650,7 +669,7 @@ function bytesToBig(bytes) {
 
 module.exports = {
   utf8Encode, utf8Decode, toHex, fromHex,
-  b64Encode, b64Decode, b64uEncode, b64uDecode,
+  b64Encode, b64Decode, b64uEncode, b64uDecode, b64uDecodeStrict,
   concatBytes, readU32LE, writeU32LE, bigToBytes, bytesToBig,
 };
 },
@@ -676,10 +695,11 @@ module.exports = { crc32 };
 },
 "dc115": function (module, exports, require) {
 'use strict';
-// dc115-v1 协议（PROTOCOL.md §1–§3、§4.5 challenge mac）：链接解析、密钥派生、清单解密与校验。
-// 参考实现：testdata/gen_vectors.py。key / enc_key / mac_key / 提取码只在本地使用，不外发。
+// dc115-v1 协议（PROTOCOL.md §1–§3、§4.5 challenge mac）：链接解析、密钥派生、清单解密与校验；
+// 以及群组单帖交接（GROUPS_PROTOCOL.md §4–§6、§8）：交接载荷解码、封包解密、帖子清单 / 卡片校验、群 challenge mac。
+// 参考实现：testdata/gen_vectors.py。key / enc_key / mac_key / 提取码 / 帖子密钥只在本地使用，不外发。
 
-const { utf8Encode, utf8Decode, toHex, b64Decode, b64uDecode, concatBytes } = require('./bytes');
+const { utf8Encode, utf8Decode, toHex, b64Decode, b64uDecode, b64uDecodeStrict, concatBytes } = require('./bytes');
 const { sha256, hmacSha256Hex, hkdfSha256, aesGcmDecrypt } = require('./digest');
 
 const SALT = utf8Encode('dc115-salt-v1');
@@ -888,7 +908,7 @@ function rawKeyFromLink(link) {
 
 // ── 清单（§3） ─────────────────────────────────────────────────────────
 
-async function gunzip(bytes, maxOut) {
+async function gunzip(bytes, maxOut, label = '清单') {
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
   const reader = stream.getReader();
   const chunks = [];
@@ -899,36 +919,57 @@ async function gunzip(bytes, maxOut) {
     total += value.length;
     if (total > maxOut) {
       await reader.cancel().catch(() => {});
-      throw new ManifestError('too_large', '清单解压后过大');
+      throw new ManifestError('too_large', `${label}解压后过大`);
     }
     chunks.push(value);
   }
   return concatBytes(...chunks);
 }
 
-async function decryptManifest(encKey, encryptedManifest) {
+function formatLimit(bytes) {
+  return bytes % 1048576 === 0 ? `${bytes / 1048576} MiB` : `${bytes / 1024} KiB`;
+}
+
+/**
+ * 打开封包 b64std(0x01 || nonce(12) || AES-256-GCM(key, nonce, gzip(json), aad))，返回 JSON.parse 的结果。
+ * dc115-v1 清单（§3.2）与群组各类密文（GROUPS_PROTOCOL.md §4）共用：解码后 > 29 字节、首字节 0x01、
+ * 不超过 maxPayload；边解压边限长（maxPlain）。
+ * @param {object} o
+ * @param {string} o.label 错误信息里的对象名（如「清单」「帖子卡片」）
+ * @param {string} o.decryptFailed 解密失败（tag 不符）时的说明
+ * @param {boolean} [o.keepBom] 解压后的文本保留开头的 BOM（JSON.parse 会拒绝它，与 Python json.loads 一致）
+ */
+async function openEnvelope(key, text, aad, { maxPayload, maxPlain, label, decryptFailed, keepBom = false }) {
   let payload;
   try {
-    payload = b64Decode(encryptedManifest);
+    payload = b64Decode(text);
   } catch (e) {
-    throw new ManifestError('bad_payload', '清单密文不是合法的 Base64');
+    throw new ManifestError('bad_payload', `${label}密文不是合法的 Base64`);
   }
-  if (payload.length > MAX_PAYLOAD) throw new ManifestError('bad_payload', '清单密文超过 2 MiB');
-  if (payload.length <= MIN_PAYLOAD) throw new ManifestError('bad_payload', '清单密文过短');
-  if (payload[0] !== 0x01) throw new ManifestError('bad_payload', `不支持的清单封包版本 ${payload[0]}`);
+  if (payload.length > maxPayload) throw new ManifestError('bad_payload', `${label}密文超过 ${formatLimit(maxPayload)}`);
+  if (payload.length <= MIN_PAYLOAD) throw new ManifestError('bad_payload', `${label}密文过短`);
+  if (payload[0] !== 0x01) throw new ManifestError('bad_payload', `不支持的${label}封包版本 ${payload[0]}`);
   let gz;
   try {
-    gz = await aesGcmDecrypt(encKey, payload.subarray(1, 13), payload.subarray(13), AAD);
+    gz = await aesGcmDecrypt(key, payload.subarray(1, 13), payload.subarray(13), aad);
   } catch (e) {
-    throw new ManifestError('decrypt_failed', '解密失败：链接不完整或提取码错误');
+    throw new ManifestError('decrypt_failed', decryptFailed);
   }
-  let obj;
   try {
-    obj = JSON.parse(utf8Decode(await gunzip(gz, MAX_JSON_BYTES)));
+    return JSON.parse(utf8Decode(await gunzip(gz, maxPlain, label), keepBom));
   } catch (e) {
     if (e instanceof ManifestError) throw e;
-    throw new ManifestError('bad_manifest', `清单无法解析：${e.message}`);
+    throw new ManifestError('bad_manifest', `${label}无法解析：${e.message}`);
   }
+}
+
+async function decryptManifest(encKey, encryptedManifest) {
+  const obj = await openEnvelope(encKey, encryptedManifest, AAD, {
+    maxPayload: MAX_PAYLOAD,
+    maxPlain: MAX_JSON_BYTES,
+    label: '清单',
+    decryptFailed: '解密失败：链接不完整或提取码错误',
+  });
   return validateManifest(obj);
 }
 
@@ -1033,10 +1074,181 @@ function challengeMac(macKey, shareId, itemId, start, end, ts) {
   return hmacSha256Hex(macKey, `dc115-challenge-v1|${shareId}|${itemId}|${start}|${end}|${ts}`);
 }
 
+// ── 群组单帖交接（GROUPS_PROTOCOL.md §4–§6、§8） ─────────────────────────
+// 油猴脚本只拿到单帖级的 post_enc_key / post_mac_key 与短期 handoff_token（§8），不接触 group_key。
+
+const GROUP_ID_RE = /^[A-Za-z0-9]{12}$/; // group_id / post_id / member_id（§1）
+const HANDOFF_TOKEN_RE = /^[A-Za-z0-9_.-]{1,512}$/;
+const MAX_HANDOFF_BYTES = 4096; // 交接 JSON 上限（与 gen_vectors.decode_handoff 一致）
+const ITEM_ID_RE = /^[1-9][0-9]{0,9}$/;
+const MAX_ITEM_ID = 2147483647;
+// §4：各类密文的（解码后封包上限, 解压后上限）
+const SEAL_LIMITS = Object.freeze({
+  profile: [64 << 10, 256 << 10],
+  member: [16 << 10, 64 << 10],
+  card: [32 << 10, 128 << 10],
+  manifest: [MAX_PAYLOAD, MAX_JSON_BYTES],
+  cmd: [16 << 10, 64 << 10],
+  reply: [16 << 10, 64 << 10],
+  bind: [8 << 10, 32 << 10],
+});
+const SEAL_LABELS = Object.freeze({
+  profile: '群资料', member: '成员资料', card: '帖子卡片', manifest: '帖子清单', cmd: '远程指令', reply: '指令回执', bind: '绑定码',
+});
+
+function validGroupId(text) {
+  return typeof text === 'string' && GROUP_ID_RE.test(text);
+}
+
+/** §5.4：items[].id 必须是规范十进制整数 1~2147483647（无前导零、正负号、空白）。 */
+function validItemId(text) {
+  return typeof text === 'string' && ITEM_ID_RE.test(text) && Number(text) <= MAX_ITEM_ID;
+}
+
+/**
+ * §8：解码 `#dc115g=` 之后的交接载荷 b64u(紧凑 JSON {"v":1,"r","g","p","t","ek","mk"})。严格校验：
+ * b64u 无填充且规范、v 是整数 1、r 是规范化的 Relay origin（scheme 小写、无结尾 /）、g / p 为 12 位 [A-Za-z0-9]、
+ * t 只含 [A-Za-z0-9_.-] 且 ≤ 512、ek / mk 恰好 32 字节。任何一项不合法都返回 {error: 'invalid_handoff'}（不区分原因）。
+ * 成功结果对应 testdata/group_vectors.json 的 handoff_decode[].expected，只是两把密钥是字节而不是 hex。
+ */
+function decodeHandoff(text) {
+  const bad = { error: 'invalid_handoff' };
+  if (typeof text !== 'string' || text.length > Math.ceil((MAX_HANDOFF_BYTES * 4) / 3)) return bad;
+  let d;
+  try {
+    const raw = b64uDecodeStrict(text);
+    if (!raw.length || raw.length > MAX_HANDOFF_BYTES) return bad;
+    d = JSON.parse(utf8Decode(raw, true));
+  } catch (e) {
+    return bad;
+  }
+  if (!isPlainObject(d) || d.v !== 1) return bad;
+  const { r, g, p, t } = d;
+  if (typeof r !== 'string' || !validRelayUrl(r) || r !== canonicalRelay(r)) return bad;
+  if (!validGroupId(g) || !validGroupId(p)) return bad;
+  if (typeof t !== 'string' || !HANDOFF_TOKEN_RE.test(t)) return bad;
+  let encKey;
+  let macKey;
+  try {
+    encKey = b64uDecodeStrict(d.ek, 32);
+    macKey = b64uDecodeStrict(d.mk, 32);
+  } catch (e) {
+    return bad;
+  }
+  return { relay: r, group_id: g, post_id: p, handoff_token: t, enc_key: encKey, mac_key: macKey };
+}
+
+/**
+ * §4：打开群组密文 b64std(0x01 || nonce || AES-256-GCM(key, nonce, gzip(json), aad))，返回 JSON.parse 的结果
+ * （明文结构由调用方另行校验）。封包与解压上限按 kind 取 SEAL_LIMITS；解密失败不回退去尝试别的 AAD。
+ * @param {keyof SEAL_LIMITS} kind
+ * @param {string} aad 例如 `dc115-g-manifest-v1|{gid}|{pid}|{author}|{revision}`
+ */
+async function openSealed(kind, key, sealed, aad) {
+  const limits = SEAL_LIMITS[kind];
+  if (!limits) throw new Error(`unknown sealed kind: ${kind}`);
+  const label = SEAL_LABELS[kind];
+  return openEnvelope(key, sealed, utf8Encode(aad), {
+    maxPayload: limits[0],
+    maxPlain: limits[1],
+    label,
+    decryptFailed: `${label}解密失败：交接链接里的密钥不对，或数据已被篡改`,
+    keepBom: true,
+  });
+}
+
+/** §5.4：完全按 dc115-v1 §3.1 校验，另外 items[].id 必须是规范十进制 1~2147483647。返回规范化副本。 */
+function validateGroupManifest(m) {
+  const out = validateManifest(m);
+  for (const [idx, it] of out.items.entries()) {
+    if (!validItemId(it.id)) {
+      throw new ManifestError('invalid_manifest', `清单不合法：items[${idx}].id 必须是 1~2147483647 的规范十进制整数`);
+    }
+  }
+  return out;
+}
+
+/** 字符串、不含 \x00、码点数在 [lo, hi] 内（gen_vectors._text_ok）。 */
+function textOk(value, lo, hi) {
+  return typeof value === 'string' && !value.includes('\x00') && !tooLong(value, hi) && (lo <= 0 || codePoints(value) >= lo);
+}
+
+function intIn(value, lo, hi) {
+  return Number.isSafeInteger(value) && value >= lo && value <= hi;
+}
+
+/**
+ * §5.3 帖子卡片校验（判定与 gen_vectors.validate_card 一致），不合法抛 ManifestError('invalid_card')；
+ * 合法时返回规范化副本（未知字段丢弃）。
+ */
+function validateCard(c) {
+  const fail = (msg) => {
+    throw new ManifestError('invalid_card', `帖子卡片不合法：${msg}`);
+  };
+  if (!isPlainObject(c) || c.v !== 1) fail('v 必须是整数 1');
+  if (!textOk(c.title, 1, 200)) fail('title 必须是 1~200 个字符');
+  if (!textOk(c.description, 0, 4000)) fail('description 最多 4000 个字符');
+  if (!Array.isArray(c.tags) || c.tags.length > 16) fail('tags 必须是最多 16 项的数组');
+  const seen = new Set();
+  for (const [idx, tag] of c.tags.entries()) {
+    // 1~32 个字符、不含 ","、两端没有 ASCII 空白（接收方不做规范化）、互不重复（区分大小写）
+    if (!textOk(tag, 1, 32) || tag.includes(',') || tag !== asciiStrip(tag) || seen.has(tag)) fail(`tags[${idx}] 不合法`);
+    seen.add(tag);
+  }
+  if (!intIn(c.file_count, 1, MAX_ITEMS)) fail(`file_count 必须是 1~${MAX_ITEMS} 的整数`);
+  if (!intIn(c.total_size, 0, Number.MAX_SAFE_INTEGER)) fail('total_size 必须是 0 ~ 2^53−1 的整数');
+  if (typeof c.is_series !== 'boolean') fail('is_series 必须是布尔值');
+  if (!textOk(c.change_summary, 0, 500)) fail('change_summary 最多 500 个字符');
+  if (!intIn(c.created_at, 0, Number.MAX_SAFE_INTEGER) || !intIn(c.updated_at, 0, Number.MAX_SAFE_INTEGER)
+    || c.created_at > c.updated_at) {
+    fail('created_at / updated_at 必须是整数且 created_at ≤ updated_at');
+  }
+  return {
+    v: 1, title: c.title, description: c.description, tags: [...c.tags], file_count: c.file_count, total_size: c.total_size,
+    is_series: c.is_series, change_summary: c.change_summary, created_at: c.created_at, updated_at: c.updated_at,
+  };
+}
+
+/**
+ * §5.3：卡片的 file_count / total_size 必须与同版本清单一致。
+ * （各 size ≤ 2^53−1：真实总和不超过安全整数时浮点累加是精确的，超过时累加结果 ≥ 2^53，必然不等。）
+ */
+function cardMatchesManifest(card, manifest) {
+  return card.file_count === manifest.items.length
+    && card.total_size === manifest.items.reduce((acc, it) => acc + it.size, 0);
+}
+
+/**
+ * 解密并校验 GET /v1/groups/{gid}/posts/{pid} 返回的卡片与清单（§4、§5.3、§5.4）。
+ * AAD 里的作者与 revision 取自 Relay 的响应：Relay 改不了它们（AAD 不符即解密失败），
+ * 但仍可能整体返回一个旧版本（§4 防回滚由调用方比对本机见过的最高 revision）。
+ * @returns {Promise<{card: object, manifest: object}>}
+ */
+async function openGroupPost(encKey, { groupId, postId, authorMemberId, revision, encryptedCard, encryptedManifest }) {
+  if (!validGroupId(groupId) || !validGroupId(postId) || !validGroupId(authorMemberId)
+    || !Number.isSafeInteger(revision) || revision < 1) {
+    throw new ManifestError('bad_payload', '帖子信息不完整（群 / 帖子 / 作者 ID 或版本号不合法）');
+  }
+  const ctx = `${groupId}|${postId}|${authorMemberId}|${revision}`;
+  const card = validateCard(await openSealed('card', encKey, encryptedCard, `dc115-g-card-v1|${ctx}`));
+  const manifest = validateGroupManifest(await openSealed('manifest', encKey, encryptedManifest, `dc115-g-manifest-v1|${ctx}`));
+  if (!cardMatchesManifest(card, manifest)) {
+    throw new ManifestError('invalid_card', '帖子卡片不合法：file_count / total_size 与清单不一致');
+  }
+  return { card, manifest };
+}
+
+/** §6：mac = hex_lower(HMAC-SHA256(post_mac_key, "dc115-g-challenge-v1|{gid}|{pid}|{item_id}|{start}|{end}|{ts}"))。 */
+function groupChallengeMac(postMacKey, groupId, postId, itemId, start, end, ts) {
+  return hmacSha256Hex(postMacKey, `dc115-g-challenge-v1|${groupId}|${postId}|${itemId}|${start}|${end}|${ts}`);
+}
+
 module.exports = {
-  SHA1_RE, PREID_END, ManifestError, MAX_JSON_BYTES,
+  SHA1_RE, PREID_END, ManifestError, MAX_JSON_BYTES, SEAL_LIMITS,
   asciiStrip, parseLink, parseLegacyLines, parseShareInput,
   deriveKeys, rawKeyFromLink, decryptManifest, validateManifest, challengeMac,
+  validGroupId, validItemId, decodeHandoff, openSealed, validateGroupManifest, validateCard, cardMatchesManifest,
+  openGroupPost, groupChallengeMac,
 };
 },
 "digest": function (module, exports, require) {
@@ -1264,9 +1476,10 @@ module.exports = { blockUncompress };
 },
 "main": function (module, exports, require) {
 'use strict';
-// 入口：GM_xmlhttpRequest 传输层、设置存储、浮动按钮、#dc115=… 自动打开（PROTOCOL.md §7 第 5 步）。
-// @run-at document-start：#dc115=… 里带着分享密钥，要在 115 自己的脚本读到 location.href 之前
-// 取出并从地址栏抹掉；界面等 DOMContentLoaded 之后再挂。
+// 入口：GM_xmlhttpRequest 传输层、设置存储、浮动按钮、#dc115=… / #dc115g=… 自动打开
+// （PROTOCOL.md §7 第 5 步；GROUPS_PROTOCOL.md §8 群组网页 → 油猴单帖交接）。
+// @run-at document-start：#dc115=… 里带着分享密钥、#dc115g=… 里带着帖子密钥与交接令牌，要在 115 自己的脚本
+// 读到 location.href 之前取出并从地址栏抹掉；界面等 DOMContentLoaded 之后再挂。
 
 /* global GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_registerMenuCommand, GM */
 
@@ -1337,54 +1550,90 @@ function getCurrentCid(doc = document, loc = location) {
 }
 
 /**
+ * 从 location.hash 里取出指定前缀的片段并立刻从地址栏抹掉：只调用一次 history.replaceState，
+ * 同一前缀出现多次也全部抹掉（值取第一个），其余 hash 片段原样保留。
+ * @param {string[]} prefixes 如 ['dc115=', 'dc115g=']
+ * @returns {Map<string, string>|null} 前缀 → 原始值（未做 URL 解码）；一个都没有时返回 null，且不动地址栏
+ */
+function takeFromHash(loc, hist, prefixes) {
+  const hash = (loc.hash || '').replace(/^#/, '');
+  if (!hash) return null;
+  const found = new Map();
+  const rest = [];
+  for (const part of hash.split('&')) {
+    const prefix = prefixes.find((p) => part.startsWith(p));
+    if (prefix === undefined) {
+      if (part) rest.push(part);
+    } else if (!found.has(prefix)) {
+      found.set(prefix, part.slice(prefix.length));
+    }
+  }
+  if (!found.size) return null;
+  hist.replaceState(hist.state, '', loc.pathname + loc.search + (rest.length ? `#${rest.join('&')}` : ''));
+  return found;
+}
+
+function decodeLink(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
  * 从 location.hash 取出 dc115=<encodeURIComponent(链接)> 并立刻从地址栏抹掉（history.replaceState），
  * 其余 hash 片段原样保留。没有 dc115= 时返回 null。
  */
 function takeDc115FromHash(loc, hist) {
-  const hash = (loc.hash || '').replace(/^#/, '');
-  if (!hash) return null;
-  const parts = hash.split('&');
-  const idx = parts.findIndex((p) => p.startsWith('dc115='));
-  if (idx < 0) return null;
-  let link = '';
-  try {
-    link = decodeURIComponent(parts[idx].slice('dc115='.length));
-  } catch (e) {
-    link = '';
-  }
-  const rest = parts.filter((p, i) => i !== idx && p);
-  hist.replaceState(hist.state, '', loc.pathname + loc.search + (rest.length ? `#${rest.join('&')}` : ''));
-  return link;
+  const found = takeFromHash(loc, hist, ['dc115=']);
+  return found ? decodeLink(found.get('dc115=')) : null;
+}
+
+/**
+ * 同时取出并抹掉 #dc115=（分享链接，URL 编码）与 #dc115g=（群组交接载荷，b64u，原样不解码），一次 replaceState。
+ * @returns {{link: string|null, group: string|null}|null} 两者都没有时返回 null
+ */
+function takeHashHandoffs(loc, hist) {
+  const found = takeFromHash(loc, hist, ['dc115=', 'dc115g=']);
+  if (!found) return null;
+  return {
+    link: found.has('dc115=') ? decodeLink(found.get('dc115=')) : null,
+    group: found.has('dc115g=') ? found.get('dc115g=') : null,
+  };
 }
 
 function boot() {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
-  if (window.top !== window.self) return; // 只在顶层页面挂按钮（@noframes 的兜底）
-
-  // 1. 立刻（document-start）取出并抹掉 #dc115=…，此时界面还没挂上，先记下来
-  let pending = takeDc115FromHash(location, history);
+  // 1. 最先（document-start）取出并抹掉 #dc115= / #dc115g=：在做任何其他事之前完成，
+  //    115 自己的脚本读到的地址、浏览器历史记录里都不再有密钥与令牌。此时界面还没挂上，先记下来
+  let pending = takeHashHandoffs(location, history);
+  if (window.top !== window.self) return; // 只在顶层页面挂按钮（@noframes 的兜底）：frame 里只抹掉、不处理
   let app = null;
-  // 来自地址栏的链接可能是任何网页构造的：fromHash 让界面先确认 Relay 地址再发请求
-  const deliver = (link) => app.open({ text: link, auto: !!link, fromHash: true });
+  // 来自地址栏的链接可能是任何网页构造的：fromHash 让界面先确认 Relay 地址再发请求（群组交接总是先确认）。
+  // 两者同时出现时只处理群组交接。
+  const deliver = (got) => (got.group !== null
+    ? app.open({ group: got.group, fromHash: true })
+    : app.open({ text: got.link, auto: !!got.link, fromHash: true }));
   window.addEventListener('hashchange', () => {
-    const link = takeDc115FromHash(location, history);
-    if (link === null) return;
-    if (app) deliver(link);
-    else pending = link;
+    const got = takeHashHandoffs(location, history);
+    if (got === null) return;
+    if (app) deliver(got);
+    else pending = got;
   });
   // 任务进行中离开 / 刷新页面先确认
   window.addEventListener('beforeunload', (ev) => (app ? app.onBeforeUnload(ev) : undefined));
 
-  // 2. DOM 就绪后挂界面，再打开先前记下的链接
+  // 2. DOM 就绪后挂界面，再打开先前记下的链接 / 交接
   const start = () => {
     if (app) return;
     const { App } = require('./ui');
     app = new App({ request: gmRequest, settings: gmSettings(), getCurrentCid: () => getCurrentCid() });
     app.mount();
     if (pending !== null) {
-      const link = pending;
+      const got = pending;
       pending = null;
-      deliver(link);
+      deliver(got);
     }
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
@@ -1396,7 +1645,7 @@ function boot() {
   }
 }
 
-module.exports = { boot, gmRequest, cidFromUrl, getCurrentCid, takeDc115FromHash };
+module.exports = { boot, gmRequest, cidFromUrl, getCurrentCid, takeDc115FromHash, takeHashHandoffs };
 },
 "md5": function (module, exports, require) {
 'use strict';
@@ -1587,16 +1836,21 @@ module.exports = {
 },
 "relay": function (module, exports, require) {
 'use strict';
-// Relay HTTP 客户端（PROTOCOL.md §4.3–4.5）。只发送 auth_token 与 challenge 的 HMAC，
-// 从不发送 key / enc_key / mac_key / 提取码。请求不带 Cookie（anonymous）。
+// Relay HTTP 客户端（PROTOCOL.md §4.3–4.5；GROUPS_PROTOCOL.md §8、§9.5–§9.6 单帖接口）。
+// 只发送 auth_token / handoff_token 与 challenge 的 HMAC，从不发送 key / enc_key / mac_key / 提取码 / 帖子密钥。
+// 请求不带 Cookie（anonymous），只发往构造时给定的 Relay 基址。
 
 const { asciiStrip } = require('./dc115');
 
 class RelayError extends Error {
-  constructor(status, code, message) {
+  /**
+   * @param {'share'|'group'} [scope] 出错的是普通分享接口还是群组接口（决定提示里说「分享方」还是「保种者」）
+   */
+  constructor(status, code, message, scope = 'share') {
     super(message || code);
     this.status = status;
     this.code = code;
+    this.scope = scope;
   }
 }
 
@@ -1616,11 +1870,30 @@ const MESSAGES = {
   invalid_request: '请求格式不正确',
   network_error: '无法连接 Relay',
   bad_response: 'Relay 响应格式不正确',
+  // 群组（GROUPS_PROTOCOL.md §11）
+  seed_offline: '当前没有在线的保种者',
+  clock_skew: '时间校验失败：本机时间与保种者相差超过 5 分钟，请检查本机时间是否准确（建议开启自动对时）',
+  invalid_handoff_token: '交接令牌无效：可能已过期（有效期 30 分钟），或你已被移出群组。请回到群组网页重新发起秒存',
+  group_dissolved: '群组已解散',
+  group_not_found: '群组不存在',
+  post_not_found: '帖子不存在或已被删除',
+};
+
+// 群组接口里应答 challenge 的是「保种者」（群里持有该文件的成员），不是「分享方」
+const GROUP_MESSAGES = {
+  too_many_attempts: '鉴权失败次数过多，请一小时后再试',
+  rate_limited: 'Relay 请求过于频繁（每位成员每小时的校验次数有限），请稍后再试',
+  provider_busy: '保种者繁忙',
+  share_limit_exceeded: '已超过保种者设置的校验次数上限',
+  challenge_rejected: '保种者拒绝了校验请求（签名不符：交接链接里的帖子密钥可能已损坏，请回到群组网页重新发起秒存）',
+  item_not_found: '在线的保种者都没有这个文件',
+  provider_error: '保种者读取文件出错',
+  challenge_timeout: '等待保种者应答超时',
 };
 
 function describeRelayError(err) {
   if (!(err instanceof RelayError)) return String(err && err.message ? err.message : err);
-  const base = MESSAGES[err.code] || `Relay 错误 ${err.code}`;
+  const base = (err.scope === 'group' && GROUP_MESSAGES[err.code]) || MESSAGES[err.code] || `Relay 错误 ${err.code}`;
   return err.status ? `${base}（HTTP ${err.status}）` : base;
 }
 
@@ -1640,6 +1913,21 @@ function normalizeRelayBase(input) {
   return `${u.protocol}//${u.host}`;
 }
 
+const ID12_RE = /^[A-Za-z0-9]{12}$/;
+const SHA1_RE = /^[0-9a-f]{40}$/;
+const MAX_AVOID = 6; // GROUPS_PROTOCOL.md §9.6：avoid 最多 6 项
+const MAX_PROVIDER_REF = 64;
+
+function validProviderRef(ref) {
+  return typeof ref === 'string' && ref.length > 0 && ref.length <= MAX_PROVIDER_REF;
+}
+
+/** /v1/groups/{gid}/posts/{pid}；ID 先按 §1 校验，不合法的不发请求。 */
+function groupPostPath(groupId, postId) {
+  if (!ID12_RE.test(String(groupId)) || !ID12_RE.test(String(postId))) throw new Error('群 ID / 帖子 ID 不合法');
+  return `/v1/groups/${encodeURIComponent(groupId)}/posts/${encodeURIComponent(postId)}`;
+}
+
 class RelayClient {
   constructor({ request, base, timeoutMs = 40000 }) {
     this.request = request;
@@ -1651,9 +1939,17 @@ class RelayClient {
     return new URL(this.base).host;
   }
 
-  async _call(method, path, { authToken, body } = {}) {
+  /**
+   * @param {object} [o]
+   * @param {string} [o.authToken] X-Auth-Token（普通分享）
+   * @param {string} [o.handoffToken] X-Handoff-Token（群组单帖交接，§8）
+   * @param {'share'|'group'} [o.scope]
+   * @param {boolean} [o.empty] 成功响应没有正文（如 204），不解析
+   */
+  async _call(method, path, { authToken, handoffToken, body, scope = 'share', empty = false } = {}) {
     const headers = { Accept: 'application/json' };
     if (authToken) headers['X-Auth-Token'] = authToken;
+    if (handoffToken) headers['X-Handoff-Token'] = handoffToken;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let resp;
     try {
@@ -1667,8 +1963,9 @@ class RelayClient {
         timeout: this.timeoutMs,
       });
     } catch (e) {
-      throw new RelayError(0, 'network_error', `无法连接 Relay：${e && e.message ? e.message : e}`);
+      throw new RelayError(0, 'network_error', `无法连接 Relay：${e && e.message ? e.message : e}`, scope);
     }
+    if (empty && resp.status >= 200 && resp.status < 300) return null;
     let data = null;
     try {
       data = JSON.parse(resp.body);
@@ -1677,12 +1974,12 @@ class RelayClient {
     }
     if (resp.status >= 200 && resp.status < 300) {
       if (!data || typeof data !== 'object' || Array.isArray(data)) {
-        throw new RelayError(resp.status, 'bad_response', 'Relay 响应格式不正确');
+        throw new RelayError(resp.status, 'bad_response', 'Relay 响应格式不正确', scope);
       }
       return data;
     }
     const code = data && typeof data.error === 'string' ? data.error : `http_${resp.status}`;
-    throw new RelayError(resp.status, code, (data && data.message) || '');
+    throw new RelayError(resp.status, code, (data && data.message) || '', scope);
   }
 
   meta(shareId) {
@@ -1701,10 +1998,56 @@ class RelayClient {
       authToken,
       body: { item_id, start, end, ts, mac },
     });
-    if (typeof data.sha1 !== 'string' || !/^[0-9a-f]{40}$/.test(data.sha1)) {
+    if (typeof data.sha1 !== 'string' || !SHA1_RE.test(data.sha1)) {
       throw new RelayError(200, 'bad_response', 'challenge 响应缺少合法的 sha1');
     }
     return data.sha1;
+  }
+
+  // ── 群组单帖接口（交接令牌只能访问这三个，GROUPS_PROTOCOL.md §8） ─────────
+
+  /**
+   * GET /v1/groups/{gid}/posts/{pid}：帖子密文与明文元数据（作者、revision、在线保种人数…）。
+   * 只校验形状；作者 / revision 是否可信由解密时的 AAD 决定（dc115.openGroupPost）。
+   */
+  async getGroupPost(groupId, postId, handoffToken) {
+    const data = await this._call('GET', groupPostPath(groupId, postId), { handoffToken, scope: 'group' });
+    const bad = (field) => new RelayError(200, 'bad_response', `帖子响应缺少合法的 ${field}`, 'group');
+    if (data.post_id !== postId) throw bad('post_id');
+    if (typeof data.author_member_id !== 'string' || !ID12_RE.test(data.author_member_id)) throw bad('author_member_id');
+    if (!Number.isSafeInteger(data.revision) || data.revision < 1) throw bad('revision');
+    if (typeof data.encrypted_card !== 'string') throw bad('encrypted_card');
+    if (typeof data.encrypted_manifest !== 'string') throw bad('encrypted_manifest');
+    return data;
+  }
+
+  /**
+   * POST …/posts/{pid}/challenge（§9.6）。
+   * @param {string[]} [o.avoid] 让 Relay 避开的保种者（之前拿到的 provider_ref），最多 6 个
+   * @returns {Promise<{sha1: string, providerRef: string}>}
+   */
+  async groupChallenge(groupId, postId, handoffToken, { item_id, start, end, ts, mac, avoid = [] }) {
+    if (!Array.isArray(avoid) || avoid.length > MAX_AVOID || !avoid.every(validProviderRef)) {
+      throw new Error(`avoid 最多 ${MAX_AVOID} 个 provider_ref`);
+    }
+    const body = { item_id, start, end, ts, mac };
+    if (avoid.length) body.avoid = [...avoid];
+    const data = await this._call('POST', `${groupPostPath(groupId, postId)}/challenge`, { handoffToken, body, scope: 'group' });
+    if (typeof data.sha1 !== 'string' || !SHA1_RE.test(data.sha1)) {
+      throw new RelayError(200, 'bad_response', 'challenge 响应缺少合法的 sha1', 'group');
+    }
+    if (!validProviderRef(data.provider_ref)) {
+      throw new RelayError(200, 'bad_response', 'challenge 响应缺少合法的 provider_ref', 'group');
+    }
+    return { sha1: data.sha1, providerRef: data.provider_ref };
+  }
+
+  /** POST …/posts/{pid}/challenge-feedback：举报给出错误区间 SHA1 的保种者（Relay 总是回 204）。 */
+  async groupChallengeFeedback(groupId, postId, handoffToken, providerRef) {
+    if (!validProviderRef(providerRef)) throw new Error('provider_ref 不合法');
+    await this._call('POST', `${groupPostPath(groupId, postId)}/challenge-feedback`, {
+      handoffToken, body: { provider_ref: providerRef }, scope: 'group', empty: true,
+    });
   }
 }
 
@@ -1718,10 +2061,16 @@ module.exports = { RelayClient, RelayError, describeRelayError, normalizeRelayBa
 //   Relay 429 provider_busy / 504 → 退避 2s、5s 后从头重发秒传；仍失败 → failed
 //   自己的 115 凭证失效 → 整个任务暂停（auth_expired），重新登录后「继续」。
 //   每次运行都重新读取 115 登录态；任务绑定第一次运行时的账号，换了账号立即中止。
+// 群组帖子（GROUPS_PROTOCOL.md §6、§9.6）：challenge 走群接口（X-Handoff-Token + 帖子级 HMAC），应答方是保种者。
+//   坏保种者（M3，§9.6）：本轮提交给 115 的 sign_val 来自群 challenge（带 provider_ref），而 115 下一轮直接返回失败
+//   （2 / 1 / 7 以外的状态；登录失效、网络错误、响应无法解析除外）→ 把 provider_ref 记入该文件的 avoid、调用
+//   challenge-feedback，再从头重新握手；同一文件最多换 3 个不同保种者，之后按失败处理。下一轮再次要求区间校验（7）
+//   按正常的下一轮处理（仍受 maxRounds 限制），改为要求真实上传（1）按 unavailable 处理，都不举报。
+//   群组 Relay 拒绝类错误（交接令牌过期 / 被移出群 / 群已解散…）之后，本次运行不再向 Relay 发请求（再请求也不会成功）。
 
 const { AuthExpiredError, Api115Error, MKDIR_EXISTS } = require('./api115');
 const { RelayError, describeRelayError } = require('./relay');
-const { challengeMac, PREID_END } = require('./dc115');
+const { challengeMac, groupChallengeMac, PREID_END } = require('./dc115');
 
 const FINAL_STATUSES = ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired'];
 const STATUS_LABELS = {
@@ -1734,12 +2083,21 @@ const STATUS_LABELS = {
   failed: '失败',
   auth_expired: '登录失效',
 };
+// 群组帖子里同一状态的叫法（应答方是保种者）
+const GROUP_STATUS_LABELS = { ...STATUS_LABELS, share_offline: '保种者离线' };
 const RETRYABLE_RELAY_CODES = new Set(['provider_busy', 'challenge_timeout', 'rate_limited', 'network_error']);
+const MAX_AVOID = 6; // GROUPS_PROTOCOL.md §9.6：avoid 最多 6 项（更早被举报的保种者已在 Relay 上被隔离）
+// 群组：这些错误说明本次运行里再请求 Relay 也不会成功（令牌过期 / 成员已被移出、群已解散、帖子已删除…），
+// 撞到一次就停，不再发无意义的请求（伪造的令牌还会计入 (群, IP) 的鉴权失败次数，§9.6）
+const GROUP_BLOCKING_CODES = new Set([
+  'invalid_handoff_token', 'too_many_attempts', 'group_not_found', 'group_dissolved', 'post_not_found',
+]);
 const DEFAULTS = Object.freeze({
   intervalMs: 500,
   prepIntervalMs: 300, // 准备阶段每次建目录 / 列举后的间隔（防 115 频率限制）
   backoffsMs: [2000, 5000],
   maxRounds: 3,
+  maxSeeders: 3, // 群组：同一文件最多尝试几个不同保种者的应答
   verifyAttempts: 3,
   verifyIntervalMs: 1000,
 });
@@ -1790,17 +2148,43 @@ function errMessage(e) {
   return e && e.message ? e.message : String(e);
 }
 
+/** 数值型错误码（对齐 DriveCat 宿主 drive_115_upload.py `_status_code`）。 */
+function statusCodeOf(res) {
+  for (const k of ['statuscode', 'errno', 'code']) {
+    const v = res[k];
+    if (v === undefined || v === null || v === '') continue;
+    const n = Number(v);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  return null;
+}
+
+const CHECK_VALUE_FAIL_RE = /二次校验|校验失败|校验错误|校验不通过|sign[\s_-]*(?:check[\s_-]*)?(?:fail|invalid|error|wrong|mismatch)|check[\s_-]*(?:fail|invalid|error|wrong|mismatch)|sha1[\s_-]*(?:fail|invalid|error|wrong|mismatch)/i;
+const NON_SEEDER_FAIL_RE = /频繁|限流|空间不足|容量不足|目录不存在|target missing|rate[\s_-]*limit|quota|too many/i;
+
+/**
+ * 2.11：是否可以明确确认是 115 拒绝了本轮提交的区间校验值（而非未知状态 / 频控 / 配额等其他失败）。
+ * 只有明确确认的校验值拒绝才向 Relay 发送 challenge-feedback 隔离并计入举报；其他未知失败仅通过 avoid 换节点重试。
+ */
+function isCheckValueRejection(res, msg) {
+  if (!res || res.status !== 0) return false;
+  if (NON_SEEDER_FAIL_RE.test(msg)) return false;
+  if (statusCodeOf(res) === 701) return true;
+  return CHECK_VALUE_FAIL_RE.test(msg);
+}
+
 class ImportJob {
   /**
    * @param {object} o
    * @param {import('./api115').Api115} o.api
    * @param {import('./relay').RelayClient|null} [o.relay] 旧格式链接为 null
-   * @param {{shareId:string, authToken:string, macKey:Uint8Array}|null} [o.share]
+   * @param {{shareId:string, authToken:string, macKey:Uint8Array}|null} [o.share] 普通分享
+   * @param {{groupId:string, postId:string, handoffToken:string, macKey:Uint8Array}|null} [o.group] 群组单帖交接
    * @param {{items:object[]}} o.manifest 已校验的清单
    * @param {string[]} [o.itemIds] 勾选的 item id（默认全部）
    * @param {string[]} [o.emptyDirs] 勾选的空目录
    * @param {string} [o.targetCid] 目标目录 cid
-   * @param {object} [o.options] intervalMs / backoffsMs / maxRounds / verifyAttempts / verifyIntervalMs
+   * @param {object} [o.options] intervalMs / backoffsMs / maxRounds / maxSeeders / verifyAttempts / verifyIntervalMs
    * @param {(ms:number)=>Promise} [o.sleep]
    * @param {()=>number} [o.now] 毫秒
    * @param {(job:ImportJob, entry?:object)=>void} [o.onChange]
@@ -1809,6 +2193,7 @@ class ImportJob {
     this.api = o.api;
     this.relay = o.relay || null;
     this.share = o.share || null;
+    this.group = o.group || null;
     this.targetCid = String(o.targetCid ?? '0');
     this.options = { ...DEFAULTS, ...(o.options || {}) };
     this.sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -1828,8 +2213,14 @@ class ImportJob {
     this.accountId = null; // 第一次运行时登录的 115 user_id；之后每次运行 / 复核都必须一致
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
-    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0 };
+    this.relayBlocked = null; // 本次运行里 Relay 已拒绝鉴权：之后需要 challenge 的文件直接失败（值为提示文字）
+    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0, badSeeders: 0 };
     this._cancelWaiters = new Set();
+  }
+
+  /** 状态的中文名（群组帖子里应答方叫「保种者」）。 */
+  statusLabel(status) {
+    return (this.group ? GROUP_STATUS_LABELS : STATUS_LABELS)[status] || status;
   }
 
   emit(entry) {
@@ -1933,6 +2324,7 @@ class ImportJob {
     // 每次运行都重新列举：暂停期间用户可能换了账号重新登录，或在 115 里删改了目录
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
+    this.relayBlocked = null;
     this.state = 'running';
     this.error = '';
     this.cancelRequested = false;
@@ -2139,8 +2531,38 @@ class ImportJob {
     this.emit(f);
     const backoffs = this.options.backoffsMs;
     let retries = 0;
+    // 群组：115 没有通过的保种者（provider_ref），重新握手时让 Relay 避开（GROUPS_PROTOCOL.md §9.6 avoid）
+    const avoid = [];
     for (;;) {
-      const outcome = await this._attempt(f);
+      const outcome = await this._attempt(f, avoid);
+      if (outcome.badSeeder) {
+        avoid.push(outcome.badSeeder);
+        if (outcome.report) {
+          this.stats.badSeeders++;
+          await this._reportBadSeeder(outcome.badSeeder);
+        }
+        const rejected = outcome.report
+          ? `保种者的应答没有通过 115 的区间校验（${outcome.message}）`
+          : `115 返回了未知失败，未举报保种者（${outcome.message}）`;
+        let why = '';
+        if (this.relayBlocked) why = `${rejected}，且无法换保种者重试：${this.relayBlocked}`;
+        else if (avoid.length >= this.options.maxSeeders) {
+          why = outcome.report
+            ? `已尝试 ${avoid.length} 个不同保种者的应答，115 都没有通过区间校验（最后一次：${outcome.message}）`
+            : `已尝试 ${avoid.length} 个不同保种者，115 仍返回失败（最后一次：${outcome.message}）`;
+        }
+        if (why) {
+          f.status = 'failed';
+          f.message = why;
+          this.emit(f);
+          return;
+        }
+        f.message = `${rejected}，换一个保种者重新秒传（${avoid.length}/${this.options.maxSeeders}）`;
+        this.emit(f);
+        // 从头重新握手（拿新的 sign_key）前歇一下，别连续轰炸 115
+        if (this.options.intervalMs > 0) await this._wait(this.options.intervalMs);
+        continue;
+      }
       if (outcome.retry) {
         if (retries < backoffs.length) {
           const ms = backoffs[retries++];
@@ -2165,14 +2587,20 @@ class ImportJob {
     }
   }
 
-  /** 一次完整握手（最多 maxRounds 次 initupload）。返回 {status,message} 或 {retry:true,message}。 */
-  async _attempt(f) {
+  /**
+   * 一次完整握手（最多 maxRounds 次 initupload）。
+   * @param {string[]} avoid 群组：本文件要避开的保种者
+   * @returns {Promise<object>} {status,message}、{retry:true,message} 或 {badSeeder: provider_ref, message}
+   */
+  async _attempt(f, avoid = []) {
     const { item } = f;
     const name = baseName(item.path);
     const cid = this.dirIds.get(parentOf(item.path));
     if (!name.trim()) return { status: 'failed', message: '文件名非法' };
     let signKey = '';
     let signValue = '';
+    // 本轮提交给 115 的 sign_val 来自哪个保种者（群 challenge 的 provider_ref）；本地应答（整文件 / preid）时为 null
+    let seederRef = null;
     for (let round = 1; round <= this.options.maxRounds; round++) {
       this._checkCancel();
       let res;
@@ -2180,17 +2608,20 @@ class ImportJob {
         this.stats.initCalls++;
         res = await this.api.initUpload({ name, size: item.size, sha1: item.sha1, cid, signKey, signValue });
       } catch (e) {
+        // 登录失效、网络错误、响应无法解析：都不归咎于保种者
         if (e instanceof AuthExpiredError) throw e;
         // 响应解密/解析失败多半是凭证失效：复核一次（失效时抛 AuthExpiredError）
         if (!(e instanceof Api115Error) || e.kind !== 'network') await this._recheck();
         return { status: 'failed', message: errMessage(e) };
       }
-      if (!res || typeof res !== 'object') {
+      if (!res || typeof res !== 'object' || Array.isArray(res)) {
         await this._recheck();
         return { status: 'failed', message: '115 秒传响应格式异常' };
       }
       const status = res.status;
       if (status === 2) return { status: 'success', message: round > 1 ? '已通过二次校验' : '' };
+      // 改为要求真实上传（1）、再次要求区间校验（7）都不归咎于保种者（§9.6）：1 按 unavailable 处理；
+      // 7 按正常的下一轮处理（115 可能合法地连续要求多轮校验，仍受 maxRounds 限制）
       if (status === 1) return { status: 'unavailable', message: '115 服务器上没有该文件（需要真实上传）' };
       if (status === 7) {
         const newKey = String(res.sign_key || '');
@@ -2210,20 +2641,28 @@ class ImportJob {
         }
         f.message = `二次校验 ${start}-${end}`;
         this.emit(f);
-        const answer = await this._answer(item, start, end);
+        const answer = await this._answer(item, start, end, avoid);
         if (!answer.sha1) return answer;
         signKey = newKey;
         signValue = answer.sha1.toUpperCase();
+        seederRef = answer.providerRef || null;
         continue;
       }
+      // 115 直接返回失败（2 / 1 / 7 以外的状态）。先复核登录态：已失效时抛 AuthExpiredError（任务暂停，不归咎于保种者）
       await this._recheck();
-      const msg = String(res.statusmsg || res.error || res.message || '未知错误');
-      return { status: 'failed', message: `115 秒传失败(status=${status})：${msg}` };
+      const rawMsg = String(res.statusmsg || res.error || res.message || '');
+      const msg = rawMsg || '未知错误';
+      const failure = `115 秒传失败(status=${status})：${msg}`;
+      // M3（2.11）：本轮提交的 sign_val 来自群 challenge → 明确确认是校验值被拒（status=0 且 statuscode=701 或校验失败文案）
+      // 才上报 challenge-feedback 并隔离；其他未知失败允许用 avoid 换保种者重试，但不计入恶意举报。
+      if (seederRef) return { badSeeder: seederRef, report: isCheckValueRejection(res, rawMsg), message: failure };
+      return { status: 'failed', message: failure };
     }
     return { status: 'failed', message: '握手未完成' };
   }
 
-  async _answer(item, start, end) {
+  /** @returns {Promise<object>} {sha1[, providerRef]}，或 _attempt 的失败 / 重试结果 */
+  async _answer(item, start, end, avoid = []) {
     if (start === 0 && end === item.size - 1) {
       this.stats.localAnswers++;
       return { sha1: item.sha1 };
@@ -2232,20 +2671,35 @@ class ImportJob {
       this.stats.localAnswers++;
       return { sha1: item.preid };
     }
-    if (!this.relay || !this.share) {
+    if (!this.relay || (!this.share && !this.group)) {
       return { status: 'failed', message: `115 要求校验区间 ${start}-${end}，旧格式链接没有分享方可以应答` };
     }
+    if (this.relayBlocked) return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
     const ts = Math.floor(this.now() / 1000);
-    const { shareId, authToken, macKey } = this.share;
-    const mac = await challengeMac(macKey, shareId, item.id, start, end, ts);
     try {
+      if (this.group) {
+        const { groupId, postId, handoffToken, macKey } = this.group;
+        const mac = await groupChallengeMac(macKey, groupId, postId, item.id, start, end, ts);
+        this.stats.relayChallenges++;
+        const r = await this.relay.groupChallenge(groupId, postId, handoffToken, {
+          item_id: item.id, start, end, ts, mac, avoid: avoid.slice(-MAX_AVOID),
+        });
+        return { sha1: r.sha1, providerRef: r.providerRef };
+      }
+      const { shareId, authToken, macKey } = this.share;
+      const mac = await challengeMac(macKey, shareId, item.id, start, end, ts);
       this.stats.relayChallenges++;
       const sha1 = await this.relay.challenge(shareId, authToken, { item_id: item.id, start, end, ts, mac });
       return { sha1 };
     } catch (e) {
       if (!(e instanceof RelayError)) throw e;
-      if (e.code === 'share_offline') {
-        return { status: 'share_offline', message: '分享方当前不在线，无法应答 115 的区间校验' };
+      if (e.code === 'share_offline' || e.code === 'seed_offline') {
+        const who = this.group ? '当前没有在线的保种者' : '分享方当前不在线';
+        return { status: 'share_offline', message: `${who}，无法应答 115 的区间校验` };
+      }
+      if (GROUP_BLOCKING_CODES.has(e.code) && this.group) {
+        this.relayBlocked = describeRelayError(e);
+        return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
       }
       if (RETRYABLE_RELAY_CODES.has(e.code) || e.status === 504) {
         return { retry: true, message: describeRelayError(e) };
@@ -2253,10 +2707,23 @@ class ImportJob {
       return { status: 'failed', message: `区间校验失败：${describeRelayError(e)}` };
     }
   }
+
+  /** M3：把应答没通过 115 校验的保种者报告给 Relay（它在该帖上被隔离 1 小时）。尽力而为：失败也照样换保种者。 */
+  async _reportBadSeeder(ref) {
+    if (!this.group || this.relayBlocked) return;
+    const { groupId, postId, handoffToken } = this.group;
+    try {
+      await this.relay.groupChallengeFeedback(groupId, postId, handoffToken, ref);
+    } catch (e) {
+      if (!(e instanceof RelayError)) throw e;
+      if (GROUP_BLOCKING_CODES.has(e.code)) this.relayBlocked = describeRelayError(e);
+    }
+  }
 }
 
 module.exports = {
-  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, DEFAULTS, parentOf, baseName, ancestors,
+  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, GROUP_STATUS_LABELS, DEFAULTS,
+  parentOf, baseName, ancestors, isCheckValueRejection,
 };
 },
 "tree": function (module, exports, require) {
@@ -2407,8 +2874,12 @@ module.exports = { buildTree, Selection, formatSize };
 'use strict';
 // 115 页面上的浮动按钮 + 对话框（Shadow DOM 隔离样式）。
 // 清单里的文件名来自不可信的分享方：只用 textContent / 文本节点输出，绝不拼 innerHTML。
+// 两种来源：dc115-v1 分享链接（#dc115= / 手动粘贴），以及群组网页交接过来的单帖秒存（#dc115g=，
+// GROUPS_PROTOCOL.md §8）：先让用户确认 Relay 主机名，再拉取帖子、解密卡片与清单，之后与普通分享共用勾选 / 导入流程。
 
-const { parseShareInput, deriveKeys, rawKeyFromLink, decryptManifest, ManifestError } = require('./dc115');
+const {
+  parseShareInput, deriveKeys, rawKeyFromLink, decryptManifest, ManifestError, decodeHandoff, openGroupPost,
+} = require('./dc115');
 const { RelayClient, RelayError, describeRelayError, normalizeRelayBase } = require('./relay');
 const { Api115 } = require('./api115');
 const { ImportJob, STATUS_LABELS, DEFAULTS } = require('./runner');
@@ -2514,6 +2985,47 @@ function btn(label, onclick, cls = '') {
   return h('button', { class: `btn ${cls}`.trim(), type: 'button', onclick }, label);
 }
 
+// GROUPS_PROTOCOL.md §4 防回滚：记住本机见过的每个帖子的最高 revision，Relay 返回更旧的版本时拒绝。
+// 只存「Relay origin|群 ID/帖子 ID → 版本号」（Relay 本来就以明文保存它们），不存任何密钥或令牌；
+// 按写入顺序保留最近的若干条。键里带上规范化的 Relay origin（scheme://host[:port]），不同 Relay 上恰好
+// 同 ID 的群 / 帖子互不影响（2.7）。旧版不带 origin 的键读取时忽略、下次写入时清掉：沿用它们会让一个
+// Relay 的版本号影响另一个 Relay，正是要修的问题。
+const REVISIONS_KEY = 'groupRevisions';
+const REVISIONS_KEEP = 500;
+const REVISION_ORIGIN_RE = /^https?:\/\/[^\s|/?#@]{1,255}$/;
+const REVISION_KEY_RE = /^(https?:\/\/[^\s|/?#@]{1,255})\|[A-Za-z0-9]{12}\/[A-Za-z0-9]{12}$/;
+
+function revisionKey(origin, groupId, postId) {
+  if (typeof origin !== 'string' || !REVISION_ORIGIN_RE.test(origin)) return null;
+  const key = `${origin}|${groupId}/${postId}`;
+  return REVISION_KEY_RE.test(key) ? key : null;
+}
+
+function readRevisions(settings) {
+  const all = settings.get(REVISIONS_KEY, null);
+  const out = new Map();
+  if (!all || typeof all !== 'object' || Array.isArray(all)) return out;
+  for (const [k, v] of Object.entries(all)) if (REVISION_KEY_RE.test(k) && Number.isSafeInteger(v) && v > 0) out.set(k, v);
+  return out;
+}
+
+/** origin：RelayClient.base（normalizeRelayBase 的结果）。origin 不合法时返回 0，绝不退回到共享的键。 */
+function seenRevision(settings, origin, groupId, postId) {
+  const key = revisionKey(origin, groupId, postId);
+  return key ? readRevisions(settings).get(key) || 0 : 0;
+}
+
+function rememberRevision(settings, origin, groupId, postId, revision) {
+  const key = revisionKey(origin, groupId, postId);
+  if (!key || !Number.isSafeInteger(revision) || revision < 1) return;
+  const all = readRevisions(settings);
+  const best = Math.max(revision, all.get(key) || 0);
+  all.delete(key);
+  all.set(key, best); // 移到最后（最近）
+  const keep = [...all].slice(-REVISIONS_KEEP);
+  settings.set(REVISIONS_KEY, Object.fromEntries(keep));
+}
+
 class App {
   /**
    * @param {object} deps
@@ -2540,6 +3052,8 @@ class App {
       inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
       manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
       targetCid: null, verifiedCid: null, starting: false, error: '',
+      // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post}；card 为解密后的帖子卡片
+      group: null, card: null, groupError: '',
     };
   }
 
@@ -2600,6 +3114,7 @@ class App {
   /**
    * @param {object} [opts]
    * @param {string} [opts.text] 要打开的链接（替换当前状态）
+   * @param {string} [opts.group] 群组单帖交接载荷（#dc115g= 之后的部分，替换当前状态；总是先确认 Relay）
    * @param {boolean} [opts.auto] 立即解析
    * @param {boolean} [opts.fromHash] 链接来自页面地址 #dc115=…（任何网页都能构造）：连接 Relay 前先让用户确认
    * @param {'settings'} [opts.view]
@@ -2608,7 +3123,7 @@ class App {
     this.overlay.hidden = false;
     if (opts.view === 'settings') return this.showSettings();
     const job = this.s.job;
-    if (opts.text !== undefined) {
+    if (opts.text !== undefined || opts.group !== undefined) {
       if (job && job.state === 'running') {
         this.showProgress();
         this.flash('当前导入任务还在进行，请等它结束（或取消）后再打开新的分享链接');
@@ -2618,20 +3133,24 @@ class App {
       if (left) {
         const s = this.s;
         return this.showConfirm('打开新的分享链接', [
-          `当前导入任务还有 ${left} 项没有完成（等待、失败、分享方离线或登录失效）。`,
+          `当前导入任务还有 ${left} 项没有完成（等待、失败、${job.statusLabel('share_offline')}或登录失效）。`,
           '打开新的分享链接会放弃这个任务（已经导入到 115 的文件不受影响）。是否继续？',
         ], {
           cancel: '保留当前任务',
           ok: '放弃并打开新链接',
           onCancel: () => this.showProgress(),
-          onOk: () => (this.s === s ? this._openLink(opts) : undefined),
+          onOk: () => (this.s === s ? this._openIncoming(opts) : undefined),
         });
       }
-      return this._openLink(opts);
+      return this._openIncoming(opts);
     }
     if (this.s.job) return this.showProgress();
     if (this.view === 'settings' || this.view === 'confirm') return this.showInput();
     return this.render();
+  }
+
+  _openIncoming(opts) {
+    return opts.group !== undefined ? this._openGroup(opts.group) : this._openLink(opts);
   }
 
   _openLink({ text, auto, fromHash }) {
@@ -2669,6 +3188,95 @@ class App {
     }
   }
 
+  // ── 群组单帖交接（#dc115g=，GROUPS_PROTOCOL.md §8） ──────────────────────
+
+  /** 解码交接载荷 → 确认 Relay 主机名（确认之前不发任何请求）→ loadGroupPost()。 */
+  _openGroup(text) {
+    this._reset();
+    const handoff = decodeHandoff(text);
+    let relay = null;
+    if (!handoff.error) {
+      try {
+        relay = new RelayClient({ request: this.request, base: handoff.relay });
+      } catch (e) {
+        relay = null;
+      }
+    }
+    if (!relay) return this.showInput('群组交接链接无效或不完整，请回到群组网页重新发起秒存');
+    const s = this.s;
+    s.relay = relay;
+    s.group = {
+      groupId: handoff.group_id, postId: handoff.post_id, handoffToken: handoff.handoff_token,
+      encKey: handoff.enc_key, macKey: handoff.mac_key, post: null,
+    };
+    return this.showConfirm('群组帖子秒存', [
+      `来自群组网页的单帖秒存，将连接 Relay：${relay.host}，是否继续？`,
+      '只有确认后才会向这个地址发送请求。不认识这个地址请点“取消”。',
+    ], {
+      cancel: '取消',
+      ok: '继续',
+      onCancel: () => (this.s === s ? this.showInput() : undefined), // showInput 会丢掉交接状态（密钥与令牌）
+      onOk: () => (this.s === s ? this.loadGroupPost() : undefined),
+    });
+  }
+
+  /** 拉取帖子 → 防回滚检查 → 解密校验卡片与清单 → 勾选页。 */
+  async loadGroupPost() {
+    const stale = this._begin();
+    const s = this.s;
+    const g = s.group;
+    if (!g) return this.showInput();
+    s.groupError = '';
+    this.showGroupStatus();
+    try {
+      const post = await s.relay.getGroupPost(g.groupId, g.postId, g.handoffToken);
+      if (stale()) return undefined;
+      const seen = seenRevision(this.settings, s.relay.base, g.groupId, g.postId);
+      if (post.revision < seen) {
+        throw new Error(`Relay 返回的帖子是第 ${post.revision} 版，比本机之前见过的第 ${seen} 版更旧（可能被回滚），已拒绝`);
+      }
+      const { card, manifest } = await openGroupPost(g.encKey, {
+        groupId: g.groupId,
+        postId: g.postId,
+        authorMemberId: post.author_member_id,
+        revision: post.revision,
+        encryptedCard: post.encrypted_card,
+        encryptedManifest: post.encrypted_manifest,
+      });
+      if (stale()) return undefined;
+      rememberRevision(this.settings, s.relay.base, g.groupId, g.postId, post.revision);
+      const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+      g.post = {
+        seq: count(post.seq), revision: post.revision, onlineSeeders: count(post.online_seeders),
+        invalidReports: count(post.invalid_reports),
+      };
+      s.card = card;
+      s.manifest = manifest;
+      return this.showSelect();
+    } catch (e) {
+      if (stale()) return undefined;
+      s.groupError = `读取群组帖子失败：${errText(e)}`;
+      return this.showGroupStatus();
+    }
+  }
+
+  /** 群组帖子加载中 / 出错（view = 'group'）。关掉对话框再打开时原样显示。 */
+  showGroupStatus() {
+    const s = this.s;
+    if (!s.group) return this.showInput();
+    const relayInfo = h('div', { class: 'info' }, h('span', {}, 'Relay：', h('b', {}, s.relay.host)));
+    if (!s.groupError) {
+      return this.setView('group', '群组帖子秒存', [
+        relayInfo, h('div', { class: 'note' }, `正在连接 Relay（${s.relay.host}）读取群组帖子…`),
+      ], []);
+    }
+    return this.setView('group', '群组帖子秒存', [
+      relayInfo,
+      h('div', { class: 'error' }, s.groupError),
+      h('div', { class: 'note' }, '交接令牌 30 分钟内有效；过期或无法读取时，请回到群组网页重新发起秒存。'),
+    ], [btn('返回', () => this.showInput()), btn('重试', () => this.loadGroupPost(), 'primary')]);
+  }
+
   showConfirm(title, lines, { ok, cancel, onOk, onCancel }) {
     this.setView('confirm', title, lines.map((line) => h('div', { class: 'note' }, line)),
       [btn(cancel, onCancel), btn(ok, onOk, 'primary')]);
@@ -2681,7 +3289,7 @@ class App {
   render() {
     const views = {
       input: () => this.showInput(), password: () => this.showPassword(), select: () => this.showSelect(),
-      progress: () => this.showProgress(), settings: () => this.showSettings(),
+      progress: () => this.showProgress(), settings: () => this.showSettings(), group: () => this.showGroupStatus(),
     };
     return (views[this.view] || views.input)();
   }
@@ -2705,6 +3313,8 @@ class App {
   // ── 1. 输入链接 ────────────────────────────────────────────────────────
 
   showInput(error) {
+    // 输入页只处理分享链接：回到这里就丢掉群组交接状态（帖子密钥与交接令牌不再留在内存里）
+    if (this.s.group && !this.s.job) this._reset();
     const ta = h('textarea', {
       rows: 5,
       placeholder: '粘贴分享链接，例如：\nhttps://relay.example.com/s/aB3k9Xm2Qp7Z#k=…\ndc115://aB3k9Xm2Qp7Z#…\n或旧格式（每行一条）：115://路径|大小|sha1[|preid]',
@@ -2831,16 +3441,26 @@ class App {
     }
     if (s.targetCid === null) s.targetCid = String(this.getCurrentCid() || '0');
     const m = s.manifest;
+    const g = s.group;
     const totalSize = m.items.reduce((acc, it) => acc + it.size, 0);
+    // 群组帖子的标题在卡片里（清单 title 可能为空）；保种人数是 Relay 的实时快照
+    const title = g && s.card ? s.card.title : m.title;
+    const seeders = g && g.post ? g.post.onlineSeeders : null;
 
     const info = h('div', { class: 'info' },
-      m.title ? h('span', {}, '标题：', h('b', {}, m.title)) : null,
+      title ? h('span', {}, '标题：', h('b', {}, title)) : null,
+      g && g.post && g.post.seq ? h('span', {}, `群帖 #${g.post.seq}`) : null,
       h('span', {}, `${m.items.length} 个文件，${formatSize(totalSize)}`),
       s.legacy ? h('span', {}, '旧格式（无 Relay）') : h('span', {}, 'Relay：', h('b', {}, s.relay.host)),
-      !s.legacy && s.meta ? h('span', {}, s.meta.online ? `分享方在线（${s.meta.online_providers || 1}）` : '分享方离线') : null);
+      g && seeders !== null ? h('span', {}, seeders > 0 ? `保种者在线（${seeders}）` : '保种者离线') : null,
+      !s.legacy && !g && s.meta ? h('span', {}, s.meta.online ? `分享方在线（${s.meta.online_providers || 1}）` : '分享方离线') : null);
     const warns = [];
     if (s.legacy) warns.push(h('div', { class: 'warn' }, '旧格式链接没有分享方应答：只有 115 直接秒传或可用本地信息（整文件 / preid）应答的文件能成功。'));
-    else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
+    else if (g) {
+      if (seeders === 0) warns.push(h('div', { class: 'warn' }, '当前没有在线的保种者：需要区间校验的文件会标记为“保种者离线”，稍后可重试。'));
+      const reports = g.post ? g.post.invalidReports : null;
+      if (reports) warns.push(h('div', { class: 'warn' }, `有 ${reports} 位群成员反馈这个帖子在 115 上已失效，可能无法秒传。`));
+    } else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
 
     this.treeEl = h('div', { class: 'tree' });
     this.summaryEl = h('span', { class: 'note' });
@@ -2983,10 +3603,12 @@ class App {
       if (this.s !== s || this.view !== 'select') return undefined;
     }
     s.targetCid = cid;
+    const g = s.group;
     s.job = new ImportJob({
       api: this.api,
       relay: s.legacy ? null : s.relay,
-      share: s.legacy ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
+      share: s.legacy || g ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
+      group: g ? { groupId: g.groupId, postId: g.postId, handoffToken: g.handoffToken, macKey: g.macKey } : null,
       manifest: s.manifest,
       itemIds: items.map((it) => it.id),
       emptyDirs,
@@ -3040,8 +3662,9 @@ class App {
   updateRow(entry) {
     const refs = this.rowMap && this.rowMap.get(entry);
     if (!refs) return;
+    const job = this.s.job;
     refs.badge.className = `badge ${entry.status}`;
-    refs.badge.textContent = STATUS_LABELS[entry.status] || entry.status;
+    refs.badge.textContent = job ? job.statusLabel(entry.status) : STATUS_LABELS[entry.status] || entry.status;
     refs.msg.textContent = entry.message || '';
   }
 
@@ -3069,7 +3692,7 @@ class App {
     this.progressBar.style.width = `${c.total ? Math.round((done / c.total) * 100) : 100}%`;
     const parts = [`共 ${c.total} 个文件`];
     for (const key of ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired', 'pending']) {
-      if (c[key]) parts.push(`${STATUS_LABELS[key]} ${c[key]}`);
+      if (c[key]) parts.push(`${job.statusLabel(key)} ${c[key]}`);
     }
     if (job.dirs.length) parts.push(`空目录 ${job.dirs.filter((d) => d.status === 'success').length}/${job.dirs.length}`);
     this.progressSummary.replaceChildren(...parts.map((p) => h('span', {}, p)));

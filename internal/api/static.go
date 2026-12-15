@@ -58,9 +58,16 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 	s.serveAsset(w, r, "index.html")
 }
 
+// handleGroupPage serves the group page for /g/{gid} and /g/{gid}/. The page
+// itself validates the id and reads (and erases) the invite fragment, which
+// never reaches the server.
+func (s *Server) handleGroupPage(w http.ResponseWriter, r *http.Request) {
+	s.serveAsset(w, r, "group.html")
+}
+
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("file")
-	if name == "index.html" {
+	if name == "index.html" || name == "group.html" {
 		writeError(w, http.StatusNotFound, errNotFound, "")
 		return
 	}

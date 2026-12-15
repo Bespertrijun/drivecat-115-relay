@@ -5,10 +5,16 @@
 //   Relay 429 provider_busy / 504 → 退避 2s、5s 后从头重发秒传；仍失败 → failed
 //   自己的 115 凭证失效 → 整个任务暂停（auth_expired），重新登录后「继续」。
 //   每次运行都重新读取 115 登录态；任务绑定第一次运行时的账号，换了账号立即中止。
+// 群组帖子（GROUPS_PROTOCOL.md §6、§9.6）：challenge 走群接口（X-Handoff-Token + 帖子级 HMAC），应答方是保种者。
+//   坏保种者（M3，§9.6）：本轮提交给 115 的 sign_val 来自群 challenge（带 provider_ref），而 115 下一轮直接返回失败
+//   （2 / 1 / 7 以外的状态；登录失效、网络错误、响应无法解析除外）→ 把 provider_ref 记入该文件的 avoid、调用
+//   challenge-feedback，再从头重新握手；同一文件最多换 3 个不同保种者，之后按失败处理。下一轮再次要求区间校验（7）
+//   按正常的下一轮处理（仍受 maxRounds 限制），改为要求真实上传（1）按 unavailable 处理，都不举报。
+//   群组 Relay 拒绝类错误（交接令牌过期 / 被移出群 / 群已解散…）之后，本次运行不再向 Relay 发请求（再请求也不会成功）。
 
 const { AuthExpiredError, Api115Error, MKDIR_EXISTS } = require('./api115');
 const { RelayError, describeRelayError } = require('./relay');
-const { challengeMac, PREID_END } = require('./dc115');
+const { challengeMac, groupChallengeMac, PREID_END } = require('./dc115');
 
 const FINAL_STATUSES = ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired'];
 const STATUS_LABELS = {
@@ -21,12 +27,21 @@ const STATUS_LABELS = {
   failed: '失败',
   auth_expired: '登录失效',
 };
+// 群组帖子里同一状态的叫法（应答方是保种者）
+const GROUP_STATUS_LABELS = { ...STATUS_LABELS, share_offline: '保种者离线' };
 const RETRYABLE_RELAY_CODES = new Set(['provider_busy', 'challenge_timeout', 'rate_limited', 'network_error']);
+const MAX_AVOID = 6; // GROUPS_PROTOCOL.md §9.6：avoid 最多 6 项（更早被举报的保种者已在 Relay 上被隔离）
+// 群组：这些错误说明本次运行里再请求 Relay 也不会成功（令牌过期 / 成员已被移出、群已解散、帖子已删除…），
+// 撞到一次就停，不再发无意义的请求（伪造的令牌还会计入 (群, IP) 的鉴权失败次数，§9.6）
+const GROUP_BLOCKING_CODES = new Set([
+  'invalid_handoff_token', 'too_many_attempts', 'group_not_found', 'group_dissolved', 'post_not_found',
+]);
 const DEFAULTS = Object.freeze({
   intervalMs: 500,
   prepIntervalMs: 300, // 准备阶段每次建目录 / 列举后的间隔（防 115 频率限制）
   backoffsMs: [2000, 5000],
   maxRounds: 3,
+  maxSeeders: 3, // 群组：同一文件最多尝试几个不同保种者的应答
   verifyAttempts: 3,
   verifyIntervalMs: 1000,
 });
@@ -77,17 +92,43 @@ function errMessage(e) {
   return e && e.message ? e.message : String(e);
 }
 
+/** 数值型错误码（对齐 DriveCat 宿主 drive_115_upload.py `_status_code`）。 */
+function statusCodeOf(res) {
+  for (const k of ['statuscode', 'errno', 'code']) {
+    const v = res[k];
+    if (v === undefined || v === null || v === '') continue;
+    const n = Number(v);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  return null;
+}
+
+const CHECK_VALUE_FAIL_RE = /二次校验|校验失败|校验错误|校验不通过|sign[\s_-]*(?:check[\s_-]*)?(?:fail|invalid|error|wrong|mismatch)|check[\s_-]*(?:fail|invalid|error|wrong|mismatch)|sha1[\s_-]*(?:fail|invalid|error|wrong|mismatch)/i;
+const NON_SEEDER_FAIL_RE = /频繁|限流|空间不足|容量不足|目录不存在|target missing|rate[\s_-]*limit|quota|too many/i;
+
+/**
+ * 2.11：是否可以明确确认是 115 拒绝了本轮提交的区间校验值（而非未知状态 / 频控 / 配额等其他失败）。
+ * 只有明确确认的校验值拒绝才向 Relay 发送 challenge-feedback 隔离并计入举报；其他未知失败仅通过 avoid 换节点重试。
+ */
+function isCheckValueRejection(res, msg) {
+  if (!res || res.status !== 0) return false;
+  if (NON_SEEDER_FAIL_RE.test(msg)) return false;
+  if (statusCodeOf(res) === 701) return true;
+  return CHECK_VALUE_FAIL_RE.test(msg);
+}
+
 class ImportJob {
   /**
    * @param {object} o
    * @param {import('./api115').Api115} o.api
    * @param {import('./relay').RelayClient|null} [o.relay] 旧格式链接为 null
-   * @param {{shareId:string, authToken:string, macKey:Uint8Array}|null} [o.share]
+   * @param {{shareId:string, authToken:string, macKey:Uint8Array}|null} [o.share] 普通分享
+   * @param {{groupId:string, postId:string, handoffToken:string, macKey:Uint8Array}|null} [o.group] 群组单帖交接
    * @param {{items:object[]}} o.manifest 已校验的清单
    * @param {string[]} [o.itemIds] 勾选的 item id（默认全部）
    * @param {string[]} [o.emptyDirs] 勾选的空目录
    * @param {string} [o.targetCid] 目标目录 cid
-   * @param {object} [o.options] intervalMs / backoffsMs / maxRounds / verifyAttempts / verifyIntervalMs
+   * @param {object} [o.options] intervalMs / backoffsMs / maxRounds / maxSeeders / verifyAttempts / verifyIntervalMs
    * @param {(ms:number)=>Promise} [o.sleep]
    * @param {()=>number} [o.now] 毫秒
    * @param {(job:ImportJob, entry?:object)=>void} [o.onChange]
@@ -96,6 +137,7 @@ class ImportJob {
     this.api = o.api;
     this.relay = o.relay || null;
     this.share = o.share || null;
+    this.group = o.group || null;
     this.targetCid = String(o.targetCid ?? '0');
     this.options = { ...DEFAULTS, ...(o.options || {}) };
     this.sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -115,8 +157,14 @@ class ImportJob {
     this.accountId = null; // 第一次运行时登录的 115 user_id；之后每次运行 / 复核都必须一致
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
-    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0 };
+    this.relayBlocked = null; // 本次运行里 Relay 已拒绝鉴权：之后需要 challenge 的文件直接失败（值为提示文字）
+    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0, badSeeders: 0 };
     this._cancelWaiters = new Set();
+  }
+
+  /** 状态的中文名（群组帖子里应答方叫「保种者」）。 */
+  statusLabel(status) {
+    return (this.group ? GROUP_STATUS_LABELS : STATUS_LABELS)[status] || status;
   }
 
   emit(entry) {
@@ -220,6 +268,7 @@ class ImportJob {
     // 每次运行都重新列举：暂停期间用户可能换了账号重新登录，或在 115 里删改了目录
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
+    this.relayBlocked = null;
     this.state = 'running';
     this.error = '';
     this.cancelRequested = false;
@@ -426,8 +475,38 @@ class ImportJob {
     this.emit(f);
     const backoffs = this.options.backoffsMs;
     let retries = 0;
+    // 群组：115 没有通过的保种者（provider_ref），重新握手时让 Relay 避开（GROUPS_PROTOCOL.md §9.6 avoid）
+    const avoid = [];
     for (;;) {
-      const outcome = await this._attempt(f);
+      const outcome = await this._attempt(f, avoid);
+      if (outcome.badSeeder) {
+        avoid.push(outcome.badSeeder);
+        if (outcome.report) {
+          this.stats.badSeeders++;
+          await this._reportBadSeeder(outcome.badSeeder);
+        }
+        const rejected = outcome.report
+          ? `保种者的应答没有通过 115 的区间校验（${outcome.message}）`
+          : `115 返回了未知失败，未举报保种者（${outcome.message}）`;
+        let why = '';
+        if (this.relayBlocked) why = `${rejected}，且无法换保种者重试：${this.relayBlocked}`;
+        else if (avoid.length >= this.options.maxSeeders) {
+          why = outcome.report
+            ? `已尝试 ${avoid.length} 个不同保种者的应答，115 都没有通过区间校验（最后一次：${outcome.message}）`
+            : `已尝试 ${avoid.length} 个不同保种者，115 仍返回失败（最后一次：${outcome.message}）`;
+        }
+        if (why) {
+          f.status = 'failed';
+          f.message = why;
+          this.emit(f);
+          return;
+        }
+        f.message = `${rejected}，换一个保种者重新秒传（${avoid.length}/${this.options.maxSeeders}）`;
+        this.emit(f);
+        // 从头重新握手（拿新的 sign_key）前歇一下，别连续轰炸 115
+        if (this.options.intervalMs > 0) await this._wait(this.options.intervalMs);
+        continue;
+      }
       if (outcome.retry) {
         if (retries < backoffs.length) {
           const ms = backoffs[retries++];
@@ -452,14 +531,20 @@ class ImportJob {
     }
   }
 
-  /** 一次完整握手（最多 maxRounds 次 initupload）。返回 {status,message} 或 {retry:true,message}。 */
-  async _attempt(f) {
+  /**
+   * 一次完整握手（最多 maxRounds 次 initupload）。
+   * @param {string[]} avoid 群组：本文件要避开的保种者
+   * @returns {Promise<object>} {status,message}、{retry:true,message} 或 {badSeeder: provider_ref, message}
+   */
+  async _attempt(f, avoid = []) {
     const { item } = f;
     const name = baseName(item.path);
     const cid = this.dirIds.get(parentOf(item.path));
     if (!name.trim()) return { status: 'failed', message: '文件名非法' };
     let signKey = '';
     let signValue = '';
+    // 本轮提交给 115 的 sign_val 来自哪个保种者（群 challenge 的 provider_ref）；本地应答（整文件 / preid）时为 null
+    let seederRef = null;
     for (let round = 1; round <= this.options.maxRounds; round++) {
       this._checkCancel();
       let res;
@@ -467,17 +552,20 @@ class ImportJob {
         this.stats.initCalls++;
         res = await this.api.initUpload({ name, size: item.size, sha1: item.sha1, cid, signKey, signValue });
       } catch (e) {
+        // 登录失效、网络错误、响应无法解析：都不归咎于保种者
         if (e instanceof AuthExpiredError) throw e;
         // 响应解密/解析失败多半是凭证失效：复核一次（失效时抛 AuthExpiredError）
         if (!(e instanceof Api115Error) || e.kind !== 'network') await this._recheck();
         return { status: 'failed', message: errMessage(e) };
       }
-      if (!res || typeof res !== 'object') {
+      if (!res || typeof res !== 'object' || Array.isArray(res)) {
         await this._recheck();
         return { status: 'failed', message: '115 秒传响应格式异常' };
       }
       const status = res.status;
       if (status === 2) return { status: 'success', message: round > 1 ? '已通过二次校验' : '' };
+      // 改为要求真实上传（1）、再次要求区间校验（7）都不归咎于保种者（§9.6）：1 按 unavailable 处理；
+      // 7 按正常的下一轮处理（115 可能合法地连续要求多轮校验，仍受 maxRounds 限制）
       if (status === 1) return { status: 'unavailable', message: '115 服务器上没有该文件（需要真实上传）' };
       if (status === 7) {
         const newKey = String(res.sign_key || '');
@@ -497,20 +585,28 @@ class ImportJob {
         }
         f.message = `二次校验 ${start}-${end}`;
         this.emit(f);
-        const answer = await this._answer(item, start, end);
+        const answer = await this._answer(item, start, end, avoid);
         if (!answer.sha1) return answer;
         signKey = newKey;
         signValue = answer.sha1.toUpperCase();
+        seederRef = answer.providerRef || null;
         continue;
       }
+      // 115 直接返回失败（2 / 1 / 7 以外的状态）。先复核登录态：已失效时抛 AuthExpiredError（任务暂停，不归咎于保种者）
       await this._recheck();
-      const msg = String(res.statusmsg || res.error || res.message || '未知错误');
-      return { status: 'failed', message: `115 秒传失败(status=${status})：${msg}` };
+      const rawMsg = String(res.statusmsg || res.error || res.message || '');
+      const msg = rawMsg || '未知错误';
+      const failure = `115 秒传失败(status=${status})：${msg}`;
+      // M3（2.11）：本轮提交的 sign_val 来自群 challenge → 明确确认是校验值被拒（status=0 且 statuscode=701 或校验失败文案）
+      // 才上报 challenge-feedback 并隔离；其他未知失败允许用 avoid 换保种者重试，但不计入恶意举报。
+      if (seederRef) return { badSeeder: seederRef, report: isCheckValueRejection(res, rawMsg), message: failure };
+      return { status: 'failed', message: failure };
     }
     return { status: 'failed', message: '握手未完成' };
   }
 
-  async _answer(item, start, end) {
+  /** @returns {Promise<object>} {sha1[, providerRef]}，或 _attempt 的失败 / 重试结果 */
+  async _answer(item, start, end, avoid = []) {
     if (start === 0 && end === item.size - 1) {
       this.stats.localAnswers++;
       return { sha1: item.sha1 };
@@ -519,20 +615,35 @@ class ImportJob {
       this.stats.localAnswers++;
       return { sha1: item.preid };
     }
-    if (!this.relay || !this.share) {
+    if (!this.relay || (!this.share && !this.group)) {
       return { status: 'failed', message: `115 要求校验区间 ${start}-${end}，旧格式链接没有分享方可以应答` };
     }
+    if (this.relayBlocked) return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
     const ts = Math.floor(this.now() / 1000);
-    const { shareId, authToken, macKey } = this.share;
-    const mac = await challengeMac(macKey, shareId, item.id, start, end, ts);
     try {
+      if (this.group) {
+        const { groupId, postId, handoffToken, macKey } = this.group;
+        const mac = await groupChallengeMac(macKey, groupId, postId, item.id, start, end, ts);
+        this.stats.relayChallenges++;
+        const r = await this.relay.groupChallenge(groupId, postId, handoffToken, {
+          item_id: item.id, start, end, ts, mac, avoid: avoid.slice(-MAX_AVOID),
+        });
+        return { sha1: r.sha1, providerRef: r.providerRef };
+      }
+      const { shareId, authToken, macKey } = this.share;
+      const mac = await challengeMac(macKey, shareId, item.id, start, end, ts);
       this.stats.relayChallenges++;
       const sha1 = await this.relay.challenge(shareId, authToken, { item_id: item.id, start, end, ts, mac });
       return { sha1 };
     } catch (e) {
       if (!(e instanceof RelayError)) throw e;
-      if (e.code === 'share_offline') {
-        return { status: 'share_offline', message: '分享方当前不在线，无法应答 115 的区间校验' };
+      if (e.code === 'share_offline' || e.code === 'seed_offline') {
+        const who = this.group ? '当前没有在线的保种者' : '分享方当前不在线';
+        return { status: 'share_offline', message: `${who}，无法应答 115 的区间校验` };
+      }
+      if (GROUP_BLOCKING_CODES.has(e.code) && this.group) {
+        this.relayBlocked = describeRelayError(e);
+        return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
       }
       if (RETRYABLE_RELAY_CODES.has(e.code) || e.status === 504) {
         return { retry: true, message: describeRelayError(e) };
@@ -540,8 +651,21 @@ class ImportJob {
       return { status: 'failed', message: `区间校验失败：${describeRelayError(e)}` };
     }
   }
+
+  /** M3：把应答没通过 115 校验的保种者报告给 Relay（它在该帖上被隔离 1 小时）。尽力而为：失败也照样换保种者。 */
+  async _reportBadSeeder(ref) {
+    if (!this.group || this.relayBlocked) return;
+    const { groupId, postId, handoffToken } = this.group;
+    try {
+      await this.relay.groupChallengeFeedback(groupId, postId, handoffToken, ref);
+    } catch (e) {
+      if (!(e instanceof RelayError)) throw e;
+      if (GROUP_BLOCKING_CODES.has(e.code)) this.relayBlocked = describeRelayError(e);
+    }
+  }
 }
 
 module.exports = {
-  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, DEFAULTS, parentOf, baseName, ancestors,
+  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, GROUP_STATUS_LABELS, DEFAULTS,
+  parentOf, baseName, ancestors, isCheckValueRejection,
 };

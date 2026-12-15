@@ -44,7 +44,9 @@ test('metadata block is well-formed', () => {
   assert.deepEqual(meta['run-at'], ['document-start']);
   assert.ok(meta.noframes);
   assert.match(meta.version[0], /^\d+\.\d+\.\d+$/);
+  assert.equal(meta.version[0], require(path.join(ROOT, 'package.json')).version);
   for (const g of ['GM_xmlhttpRequest', 'GM_getValue', 'GM_setValue']) assert.ok(meta.grant.includes(g), g);
+  // 自建 Relay 的主机名事先未知（含群组交接载荷里的 Relay）：必须有 @connect *
   for (const c of ['115.com', 'proapi.115.com', 'webapi.115.com', 'uplb.115.com', '*']) assert.ok(meta.connect.includes(c), c);
   // 用到的 GM_* 都已声明
   const used = new Set(text.slice(text.indexOf('// ==/UserScript==')).match(/\bGM_\w+/g));
@@ -88,6 +90,52 @@ test('bundle loads without a DOM and its modules pass the protocol vectors', asy
   const k0 = await dc.deriveKeys(b64uDecode(c.raw_k_b64u), c.pwd);
   assert.equal(await dc.challengeMac(k0.macKey, c.share_id, c.item_id, c.start, c.end, c.ts), c.mac);
   for (const name of ['ecc115', 'api115', 'relay', 'runner', 'tree', 'ui', 'main']) assert.ok(req(name), name);
+});
+
+test('bundled modules pass the group vectors (hand-off, sealed card / manifest, rejects, challenge mac)', async () => {
+  const GROUP = require(path.resolve(ROOT, '..', '..', 'testdata', 'group_vectors.json'));
+  const { build } = await loadBuild();
+  const ctx = {
+    console, crypto: globalThis.crypto, TextEncoder, TextDecoder, Blob, DecompressionStream, URL, setTimeout,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(build({ testHook: true }), ctx);
+  const req = ctx.__dc115_require;
+  const dc = req('dc115');
+  const { fromHex, toHex } = req('bytes');
+  for (const v of GROUP.handoff_decode) {
+    const r = dc.decodeHandoff(v.input);
+    const got = r.error ? { error: r.error } : {
+      relay: r.relay, group_id: r.group_id, post_id: r.post_id, handoff_token: r.handoff_token,
+      post_enc_key_hex: toHex(r.enc_key), post_mac_key_hex: toHex(r.mac_key),
+    };
+    assert.deepEqual(JSON.parse(JSON.stringify(got)), v.expected, v.name);
+  }
+  for (const s of GROUP.sealed.filter((x) => x.kind === 'manifest' || x.kind === 'card')) {
+    const obj = await dc.openSealed(s.kind, fromHex(s.key_hex), s.sealed, s.aad);
+    assert.deepEqual(JSON.parse(JSON.stringify(obj)), JSON.parse(s.plaintext_json), s.name);
+    for (const aad of s.wrong_aads) await assert.rejects(dc.openSealed(s.kind, fromHex(s.key_hex), s.sealed, aad));
+  }
+  for (const s of GROUP.sealed_rejects) await assert.rejects(dc.openSealed(s.kind, fromHex(s.key_hex), s.sealed, s.aad), s.name);
+  for (const c of GROUP.challenge_mac) {
+    assert.equal(await dc.groupChallengeMac(fromHex(c.post_mac_key_hex), c.group_id, c.post_id, c.item_id, c.start, c.end, c.ts), c.mac);
+  }
+  for (const c of GROUP.group_manifest_validation) {
+    let ok = true;
+    try {
+      dc.validateGroupManifest(JSON.parse(JSON.stringify(c.value)));
+    } catch (e) {
+      ok = false;
+    }
+    assert.equal(ok, c.valid, c.name);
+  }
+});
+
+test('src never logs to the console (secrets must not end up in logs)', () => {
+  for (const file of fs.readdirSync(path.join(ROOT, 'src')).filter((f) => f.endsWith('.js'))) {
+    const code = fs.readFileSync(path.join(ROOT, 'src', file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    assert.doesNotMatch(code, /\bconsole\s*\./, file);
+  }
 });
 
 test('main: #dc115= hand-off is taken from the hash and stripped; cid from URL', () => {

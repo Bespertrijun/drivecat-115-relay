@@ -1,0 +1,186 @@
+/* Group page (/g/{id}) on top of style.css. Like style.css it loads nothing:
+   no url() and no @import (CSP default-src 'self', checked by the Go tests). */
+
+:root {
+  --warn: #9a6700;
+  --warn-bg: #fff8c5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --warn: #d29922;
+    --warn-bg: #2b2111;
+  }
+}
+
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
+.prewrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.warn { color: var(--warn); }
+.notice {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 10;
+  width: max-content;
+  max-width: min(560px, 92vw);
+  background: var(--card);
+  border: 1px solid var(--ok);
+  color: var(--ok);
+  border-radius: 8px;
+  padding: 10px 14px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+}
+.notice.err { border-color: var(--danger); color: var(--danger); }
+
+/* trust boundary */
+.trust { border-left: 4px solid var(--warn); }
+.trust summary { cursor: pointer; font-weight: 600; color: var(--warn); }
+.trust ul { margin: 10px 0 0; padding-left: 20px; }
+.trust li { margin: 4px 0; font-size: 14px; }
+
+/* forms */
+.stack { display: flex; flex-direction: column; gap: 10px; }
+.stack label { display: flex; flex-direction: column; gap: 4px; }
+.form-gap { margin-top: 14px; }
+label.check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+input[type="password"], input[type="search"], textarea, select {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+select { background: var(--card); }
+textarea { resize: vertical; min-height: 3em; }
+input[type="password"]:focus, input[type="search"]:focus, textarea:focus, select:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+input[type="file"] { font: inherit; }
+button.danger, .button.danger { color: var(--danger); border-color: var(--danger); }
+button:disabled { opacity: 0.55; cursor: default; }
+
+/* group header */
+.announcement {
+  border: 1px solid var(--warn);
+  background: var(--warn-bg);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin: 12px 0;
+}
+.announcement h3 { margin: 0 0 4px; font-size: 14px; color: var(--warn); }
+.announcement p { margin: 0; }
+.badge.owner { color: var(--accent); }
+.badge.member { color: var(--muted); }
+
+/* tabs */
+.tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 16px; }
+.tabs .tab { border-radius: 999px; }
+.tabs .tab.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.tabs .spacer { flex: 1; }
+.sync { color: var(--muted); font-size: 12px; }
+.sync.warn { color: var(--warn); }
+.count {
+  display: inline-block;
+  min-width: 1.6em;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+/* post list */
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.toolbar input[type="search"] { flex: 1 1 220px; min-width: 0; }
+.toolbar select { max-width: 12em; }
+.post-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.post-link {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.post-link:hover, .post-link:focus-visible { border-color: var(--accent); }
+.post-head { display: flex; align-items: baseline; gap: 8px; }
+.post-head .seq { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.post-head .post-title { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.post-desc {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+.post-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.post.broken .post-link { border-style: dashed; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; }
+.chip {
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+button.chip { cursor: pointer; }
+button.chip:hover { border-color: var(--accent); color: var(--accent); }
+.badge.warn { color: var(--warn); }
+.handoff { margin-top: 12px; padding: 4px 14px 12px; border: 1px dashed var(--accent); border-radius: 8px; }
+
+/* members */
+.member-list { list-style: none; margin: 8px 0 16px; padding: 0; }
+.member {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.member:last-child { border-bottom: none; }
+.member .who { flex: 1 1 180px; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.member .info { color: var(--muted); font-size: 13px; }
+.member .note { flex-basis: 100%; color: var(--muted); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.member .ops { display: flex; gap: 6px; }
+.member .ops button { padding: 3px 10px; font-size: 13px; }
+.tag { font-size: 12px; padding: 0 6px; border-radius: 4px; border: 1px solid currentColor; font-weight: normal; }
+.tag.owner { color: var(--accent); }
+.tag.me { color: var(--ok); }
+.dot { font-size: 13px; }
+.dot.online { color: var(--ok); }
+.dot.offline { color: var(--off); }
+
+/* confirmation dialog */
+dialog {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text);
+  width: min(480px, 92vw);
+  padding: 18px 20px;
+}
+dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+dialog h2 { font-size: 17px; margin: 0 0 8px; }
+
+/* Untrusted decrypted text (nicknames, titles, tags) is bidi-isolated, so
+   control characters such as U+202E cannot reorder the text around it. */
+.post-title, .post-desc, .chip, .who, .note, .prewrap, #group-name, #d-title, #me-nickname, .nick { unicode-bidi: isolate; }
+
+.local-groups { list-style: none; margin: 4px 0 0; padding: 0; }
+.local-groups li { padding: 3px 0; }
+
+@media (max-width: 560px) {
+  .toolbar select { max-width: none; flex: 1 1 40%; }
+  .member .ops { flex-basis: 100%; }
+}

@@ -66,6 +66,8 @@ type Options struct {
 	WSWriteTimeout time.Duration // per-frame write timeout (10s)
 	GCInterval     time.Duration // janitor period (10m)
 	WriteTimeout   time.Duration // default HTTP response write deadline (30s)
+
+	GroupHub *hub.GroupHub // group routing layer over Hub; created from Config when nil
 }
 
 // Server holds the Relay state shared by all handlers.
@@ -91,6 +93,8 @@ type Server struct {
 
 	wsWG     sync.WaitGroup
 	inflight inflight
+
+	groups *groupAPI // /v1/groups/* and WebSocket group frames
 }
 
 // New builds a Server.
@@ -127,6 +131,11 @@ func New(o Options) (*Server, error) {
 		}
 		s.assets = assets
 	}
+	groups, err := newGroupAPI(s, o.GroupHub)
+	if err != nil {
+		return nil, err
+	}
+	s.groups = groups
 	return s, nil
 }
 
@@ -145,6 +154,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/shares/{id}/meta", s.routeMeta)
 	mux.HandleFunc("/v1/shares/{id}/challenge", s.routeChallenge)
 	mux.HandleFunc("/v1/ws", s.handleWS)
+	s.groups.registerGroupRoutes(mux)
+	s.groups.registerPostRoutes(mux)
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, errNotFound, "")
 	})
@@ -152,6 +163,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handlePage)
 	mux.HandleFunc("GET /s/{id}", s.handlePage)
 	mux.HandleFunc("GET /s/{id}/{$}", s.handlePage)
+	mux.HandleFunc("GET /g/{gid}", s.handleGroupPage)
+	mux.HandleFunc("GET /g/{gid}/{$}", s.handleGroupPage)
 	mux.HandleFunc("GET /static/{file}", s.handleStatic)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, errNotFound, "")
@@ -368,6 +381,7 @@ func (s *Server) PruneLimiters() {
 	s.createLimit.Prune()
 	s.apiLimit.Prune()
 	s.authFails.Prune()
+	s.groups.prune()
 }
 
 // CollectGarbage runs one §6 cleanup pass: refreshes last_active_at of shares
@@ -388,6 +402,14 @@ func (s *Server) CollectGarbage(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	s.hub.DropShares(ids...)
+	gst, err := s.store.GCGroups(ctx, now)
+	if err != nil {
+		return len(ids), fmt.Errorf("group gc: %w", err)
+	}
+	if gst.GroupTombstones+gst.PostTombstones+gst.BindCodes > 0 {
+		s.log.Info("gc removed group records", "group_tombstones", gst.GroupTombstones,
+			"post_tombstones", gst.PostTombstones, "bind_codes", gst.BindCodes)
+	}
 	return len(ids), nil
 }
 

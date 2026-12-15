@@ -1,0 +1,288 @@
+'use strict';
+// 界面：群组网页交接的单帖秒存（#dc115g=，GROUPS_PROTOCOL.md §8）。先确认 Relay 主机名（确认前不发请求）→
+// 拉取帖子 → 解密卡片 / 清单 → 勾选 → 导入；取消即丢弃密钥；载荷无效 / 篡改 / 令牌过期 / 版本回滚都拒绝。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { createDocument, findAll, button } = require('./helpers/minidom');
+const { Fake115, FakeGroupRelay, router, IDENTITY_ECC, sha1, seal, encodeHandoff } = require('./helpers/fakes');
+const { Api115 } = require('../src/api115');
+const { App } = require('../src/ui');
+
+const BASE = 'https://relay.test';
+const GID = 'Gr0up1Abc2De';
+const PID = 'P0st1Xyz2Abc';
+const AUTHOR = 'Auth0rMid123';
+const REV = 3;
+const TOKEN = 'eyJnIjoiR3IwdXAxQWJjMkRlIn0.c0ffee';
+const ENC_KEY = Uint8Array.from({ length: 32 }, (_, i) => (i * 11 + 7) & 255);
+const MAC_KEY = Uint8Array.from({ length: 32 }, (_, i) => (i * 5 + 2) & 255);
+const EVIL = '<img src=x onerror=alert(1)>';
+
+const items = [
+  { id: '1', path: 'S01/E01.mkv', size: 1000, sha1: sha1('g1'), preid: '' },
+  { id: '7', path: `S01/${EVIL}.mkv`, size: 9000000, sha1: sha1('g7'), preid: '' },
+];
+const manifest = { v: 1, title: '清单里的标题', created_at: 1, items, empty_dirs: [] };
+const card = {
+  v: 1, title: `卡片标题 ${EVIL}`, description: '简介', tags: ['动画'], file_count: 2, total_size: 9001000, is_series: false,
+  change_summary: '', created_at: 1, updated_at: 2,
+};
+
+function sealPost(revision = REV, author = AUTHOR, c = card, m = manifest) {
+  const ctx = `${GID}|${PID}|${author}|${revision}`;
+  return {
+    author_member_id: author, revision,
+    encrypted_card: seal(ENC_KEY, c, `dc115-g-card-v1|${ctx}`),
+    encrypted_manifest: seal(ENC_KEY, m, `dc115-g-manifest-v1|${ctx}`),
+  };
+}
+
+async function until(pred, ms = 3000) {
+  const t0 = Date.now();
+  while (!pred()) {
+    if (Date.now() - t0 > ms) throw new Error('timeout waiting for UI');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+function setup({ post = {}, store = {} } = {}) {
+  globalThis.document = createDocument();
+  const fake = new Fake115();
+  const relay = new FakeGroupRelay({
+    base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => Date.now(),
+    post: { seq: 12, online_seeders: 2, ...sealPost(), ...post },
+  });
+  const { request: base, log } = router(fake, relay);
+  const gates = [];
+  const request = async (req) => {
+    const g = gates.find((x) => !x.hit && x.match(req));
+    if (g) {
+      g.hit = true;
+      await g.promise;
+    }
+    return base(req);
+  };
+  const hold = (match) => {
+    const g = { match, hit: false };
+    g.promise = new Promise((r) => { g.release = r; });
+    gates.push(g);
+    return g;
+  };
+  const settings = { intervalMs: 0, ...store };
+  const app = new App({
+    request,
+    settings: { get: (k, d) => (k in settings ? settings[k] : d), set: (k, v) => { settings[k] = v; } },
+    getCurrentCid: () => '0',
+    api: new Api115({ request, eccFactory: IDENTITY_ECC }),
+  });
+  app.mount();
+  const payload = encodeHandoff({ relay: BASE, groupId: GID, postId: PID, token: TOKEN, encKey: ENC_KEY, macKey: MAC_KEY });
+  return { app, fake, relay, log, settings, payload, hold };
+}
+
+test.after(async () => {
+  await new Promise((r) => setTimeout(r, 100));
+  delete globalThis.document;
+});
+
+test('hand-off: relay host is confirmed first, then the post is decrypted, selected and imported', async () => {
+  const t = setup();
+  const rangeSha = sha1('range7');
+  t.fake.behave(items[1].sha1, { mode: 'challenge', range: [4096, 8191], expect: rangeSha });
+  t.relay.addSeeder('A', rangeSha);
+
+  await t.app.open({ group: t.payload, fromHash: true });
+  assert.equal(t.app.view, 'confirm');
+  assert.equal(t.app.overlay.hidden, false);
+  assert.match(t.app.bodyEl.textContent, /来自群组网页的单帖秒存，将连接 Relay：relay\.test，是否继续？/);
+  assert.equal(t.log.length, 0); // 确认之前不发任何请求
+  assert.doesNotMatch(t.app.bodyEl.textContent, new RegExp(TOKEN.slice(0, 12)));
+
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'select');
+  const body = t.app.bodyEl;
+  // 标题取卡片（不可信，原样作为文本）；序号、文件数、Relay、在线保种人数
+  assert.ok(findAll(body, (n) => n.tagName === 'B' && n.textContent === card.title).length === 1);
+  assert.doesNotMatch(body.textContent, /清单里的标题/);
+  assert.match(body.textContent, /群帖 #12/);
+  assert.match(body.textContent, /2 个文件/);
+  assert.match(body.textContent, /relay\.test/);
+  assert.match(body.textContent, /保种者在线（2）/);
+  assert.ok(findAll(body, (n) => n.className === 'name' && n.textContent === `${EVIL}.mkv`).length === 1);
+  assert.deepEqual(t.settings.groupRevisions, { [`${BASE}|${GID}/${PID}`]: REV });
+  assert.deepEqual(t.log.map((r) => [r.method, r.url]), [['GET', `${BASE}/v1/groups/${GID}/posts/${PID}`]]);
+
+  button(t.app.footEl, '开始导入').click();
+  assert.equal(t.app.view, 'progress');
+  await until(() => t.app.s.job.state === 'done');
+  await new Promise((r) => setTimeout(r, 40));
+  const badges = findAll(t.app.bodyEl, (n) => n.className.startsWith('badge')).map((b) => b.textContent);
+  assert.deepEqual(badges, ['成功', '成功']);
+  assert.equal(t.relay.challenges.length, 1);
+  assert.equal(t.relay.challenges[0].macOk, true);
+  assert.ok(t.fake.findPath(`S01/${EVIL}.mkv`));
+});
+
+test('cancel at the confirmation sends nothing and drops the hand-off secrets', async () => {
+  const t = setup();
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '取消').click();
+  assert.equal(t.app.view, 'input');
+  assert.equal(t.app.s.group, null);
+  assert.equal(t.app.s.relay, null);
+  assert.equal(findAll(t.app.bodyEl, (n) => n.tagName === 'TEXTAREA')[0].value, ''); // 载荷不会进输入框
+  // 关掉对话框再打开：确认被放弃，同样丢弃
+  await t.app.open({ group: t.payload, fromHash: true });
+  t.app.close();
+  t.app.open();
+  assert.equal(t.app.view, 'input');
+  assert.equal(t.app.s.group, null);
+  assert.equal(t.log.length, 0);
+});
+
+test('an invalid hand-off payload is refused without any request', async () => {
+  const t = setup();
+  const nonCanonical = encodeHandoff({ relay: 'HTTPS://relay.test', groupId: GID, postId: PID, token: TOKEN, encKey: ENC_KEY, macKey: MAC_KEY });
+  for (const bad of ['', 'garbage!', `${t.payload}=`, nonCanonical]) {
+    await t.app.open({ group: bad, fromHash: true });
+    assert.equal(t.app.view, 'input', bad.slice(0, 20));
+    assert.match(t.app.bodyEl.textContent, /群组交接链接无效或不完整/);
+    assert.equal(t.app.s.group, null);
+  }
+  assert.equal(t.log.length, 0);
+});
+
+test('a post the relay tampered with (author / revision) fails to decrypt; retry after it is fixed', async () => {
+  const t = setup({ post: { revision: REV + 1 } }); // 密文是第 3 版，Relay 却说是第 4 版
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'group' && /失败/.test(t.app.bodyEl.textContent));
+  assert.match(t.app.bodyEl.textContent, /读取群组帖子失败：帖子卡片解密失败：交接链接里的密钥不对，或数据已被篡改/);
+  assert.equal(t.app.s.manifest, null);
+  assert.equal(t.settings.groupRevisions, undefined); // 没通过认证的版本号不记
+  t.relay.post.revision = REV;
+  t.relay.post.author_member_id = 'Own3rMid1234';
+  button(t.app.footEl, '重试').click();
+  await until(() => /失败/.test(t.app.bodyEl.textContent) && t.relay.calls.length === 2);
+  t.relay.post.author_member_id = AUTHOR;
+  button(t.app.footEl, '重试').click();
+  await until(() => t.app.view === 'select');
+  // 「返回」回到输入页并丢弃交接状态
+  button(t.app.footEl, '返回').click();
+  assert.equal(t.app.view, 'input');
+  assert.equal(t.app.s.group, null);
+});
+
+test('rollback protection: an older revision than one seen before is refused (§4), isolated per relay origin (2.7)', async () => {
+  const t = setup({ store: { groupRevisions: { [`${BASE}|${GID}/${PID}`]: REV + 2, [`${GID}/${PID}`]: 99, 'bad key': 9 } } });
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'group' && /更旧/.test(t.app.bodyEl.textContent));
+  assert.match(t.app.bodyEl.textContent, /第 3 版，比本机之前见过的第 5 版更旧/);
+  assert.equal(t.app.s.manifest, null);
+
+  // 先看过第 4 版，Relay 之后又拿出（合法加密的）第 3 版：拒绝
+  const t2 = setup({ post: sealPost(4), store: { groupRevisions: { [`${GID}/${PID}`]: 99 } } }); // 旧版无 origin 键被忽略并在写入时清理
+  await t2.app.open({ group: t2.payload, fromHash: true });
+  button(t2.app.footEl, '继续').click();
+  await until(() => t2.app.view === 'select');
+  assert.deepEqual(t2.settings.groupRevisions, { [`${BASE}|${GID}/${PID}`]: 4 });
+  Object.assign(t2.relay.post, sealPost(3));
+  await t2.app.open({ group: t2.payload, fromHash: true });
+  button(t2.app.footEl, '继续').click();
+  await until(() => t2.app.view === 'group' && /更旧/.test(t2.app.bodyEl.textContent));
+  // 新版本照常接受，并更新记录（只保留合法键）
+  Object.assign(t2.relay.post, sealPost(5));
+  button(t2.app.footEl, '重试').click();
+  await until(() => t2.app.view === 'select');
+  assert.deepEqual(t2.settings.groupRevisions, { [`${BASE}|${GID}/${PID}`]: 5 });
+
+  // 不同 Relay origin 上恰好相同 gid/pid 的帖子互不影响（2.7）
+  const OTHER = 'https://other.relay.test';
+  const t3 = setup({ store: { groupRevisions: { [`${OTHER}|${GID}/${PID}`]: 99 } } });
+  await t3.app.open({ group: t3.payload, fromHash: true });
+  button(t3.app.footEl, '继续').click();
+  await until(() => t3.app.view === 'select');
+  assert.deepEqual(t3.settings.groupRevisions, {
+    [`${OTHER}|${GID}/${PID}`]: 99,
+    [`${BASE}|${GID}/${PID}`]: REV,
+  });
+});
+
+test('expired / revoked hand-off token while reading the post shows a clear hint', async () => {
+  const t = setup();
+  t.relay.tokenValid = false;
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'group' && /失败/.test(t.app.bodyEl.textContent));
+  assert.match(t.app.bodyEl.textContent, /交接令牌无效：可能已过期（有效期 30 分钟），或你已被移出群组.*（HTTP 403）/);
+});
+
+test('no seeder online and invalid reports are shown as warnings', async () => {
+  const t = setup({ post: { online_seeders: 0, invalid_reports: 2 } });
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'select');
+  assert.match(t.app.bodyEl.textContent, /保种者离线/);
+  assert.match(t.app.bodyEl.textContent, /当前没有在线的保种者：需要区间校验的文件会标记为“保种者离线”/);
+  assert.match(t.app.bodyEl.textContent, /有 2 位群成员反馈这个帖子在 115 上已失效/);
+
+  t.fake.behave(items[1].sha1, { mode: 'challenge', range: [10, 20000], expect: sha1('x') });
+  button(t.app.footEl, '开始导入').click();
+  await until(() => t.app.s.job.state === 'done');
+  await new Promise((r) => setTimeout(r, 40));
+  const badges = findAll(t.app.bodyEl, (n) => n.className.startsWith('badge')).map((b) => b.textContent);
+  assert.deepEqual(badges, ['成功', '保种者离线']);
+  assert.match(t.app.bodyEl.textContent, /保种者离线 1/);
+  assert.ok(button(t.app.footEl, '重试失败项'));
+});
+
+test('closing the dialog while the post loads keeps the loading view; it then continues to selection', async () => {
+  const t = setup();
+  const gate = t.hold((req) => req.url.endsWith(`/posts/${PID}`));
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '继续').click();
+  await until(() => gate.hit);
+  t.app.close();
+  t.app.open();
+  assert.equal(t.app.view, 'group');
+  assert.match(t.app.bodyEl.textContent, /正在连接 Relay（relay\.test）读取群组帖子/);
+  gate.release();
+  await until(() => t.app.view === 'select');
+  assert.equal(t.app.s.manifest.items.length, 2);
+});
+
+test('a hand-off does not silently drop an unfinished job; a stale load cannot overwrite a newer state', async () => {
+  const t = setup();
+  t.fake.behave(items[1].sha1, { mode: 'challenge', range: [10, 20000], expect: sha1('x') });
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'select');
+  button(t.app.footEl, '开始导入').click();
+  await until(() => t.app.s.job.state === 'done');
+  assert.equal(t.app.s.job.unfinishedCount(), 1); // 保种者离线
+
+  await t.app.open({ group: t.payload, fromHash: true });
+  assert.match(t.app.bodyEl.textContent, /还有 1 项没有完成/);
+  button(t.app.footEl, '保留当前任务').click();
+  assert.equal(t.app.view, 'progress');
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '放弃并打开新链接').click();
+  assert.equal(t.app.view, 'confirm');
+  assert.equal(t.app.s.job, null);
+
+  // 加载中换成了普通链接：迟到的帖子不会写进新状态
+  const gate = t.hold((req) => req.url.endsWith(`/posts/${PID}`));
+  button(t.app.footEl, '继续').click();
+  await until(() => gate.hit);
+  await t.app.open({ text: `115://legacy/b.mkv|100|${'A'.repeat(40)}`, auto: true });
+  assert.equal(t.app.view, 'select');
+  gate.release();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(t.app.view, 'select');
+  assert.equal(t.app.s.legacy, true);
+  assert.equal(t.app.s.group, null);
+  assert.equal(t.app.s.manifest.items[0].path, 'legacy/b.mkv');
+  await new Promise((r) => setTimeout(r, 40));
+});

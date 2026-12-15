@@ -1,9 +1,9 @@
 {
   "name": "dc115-rapid-userscript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "Apache-2.0",
-  "description": "Tampermonkey/Violentmonkey userscript: receive dc115-v1 shares into your own 115 account from the 115.com web page",
+  "description": "Tampermonkey/Violentmonkey userscript: receive dc115-v1 shares and dc115 group single-post hand-offs into your own 115 account from the 115.com web page",
   "type": "commonjs",
   "scripts": {
     "build": "node build.mjs",

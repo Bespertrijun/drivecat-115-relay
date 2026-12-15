@@ -16,9 +16,13 @@ function utf8Encode(text) {
   return new TextEncoder().encode(text);
 }
 
-/** 严格 UTF-8 解码（非法字节抛错，与 Python bytes.decode('utf-8') 一致）。 */
-function utf8Decode(bytes) {
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+/**
+ * 严格 UTF-8 解码（非法字节抛错，与 Python bytes.decode('utf-8') 一致）。
+ * @param {boolean} [keepBom] 保留开头的 BOM（U+FEFF）。TextDecoder 默认会悄悄去掉它；保留后 JSON.parse
+ *   会拒绝 BOM 开头的文本，与 Python json.loads 一致。
+ */
+function utf8Decode(bytes, keepBom = false) {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: keepBom }).decode(bytes);
 }
 
 function toHex(bytes) {
@@ -98,6 +102,21 @@ function b64uDecode(text) {
   return decode64(text.replace(/=+$/, ''), URL_LOOKUP);
 }
 
+/**
+ * 严格的无填充 Base64URL 解码（GROUPS_PROTOCOL.md §0）：只允许字母表字符、不得带 = 填充、
+ * 必须是规范编码（末尾多余的比特为 0，即重新编码后与输入逐字符相同）。不合法抛错。
+ * @param {number} [length] 要求解码后恰好这么多字节
+ */
+function b64uDecodeStrict(text, length) {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) {
+    throw new Error('invalid base64url');
+  }
+  const raw = decode64(text, URL_LOOKUP);
+  if (b64uEncode(raw) !== text) throw new Error('non-canonical base64url');
+  if (length !== undefined && raw.length !== length) throw new Error('unexpected base64url length');
+  return raw;
+}
+
 function concatBytes(...parts) {
   let total = 0;
   for (const p of parts) total += p.length;
@@ -140,6 +159,6 @@ function bytesToBig(bytes) {
 
 module.exports = {
   utf8Encode, utf8Decode, toHex, fromHex,
-  b64Encode, b64Decode, b64uEncode, b64uDecode,
+  b64Encode, b64Decode, b64uEncode, b64uDecode, b64uDecodeStrict,
   concatBytes, readU32LE, writeU32LE, bigToBytes, bytesToBig,
 };

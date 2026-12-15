@@ -1,8 +1,12 @@
 'use strict';
 // 115 页面上的浮动按钮 + 对话框（Shadow DOM 隔离样式）。
 // 清单里的文件名来自不可信的分享方：只用 textContent / 文本节点输出，绝不拼 innerHTML。
+// 两种来源：dc115-v1 分享链接（#dc115= / 手动粘贴），以及群组网页交接过来的单帖秒存（#dc115g=，
+// GROUPS_PROTOCOL.md §8）：先让用户确认 Relay 主机名，再拉取帖子、解密卡片与清单，之后与普通分享共用勾选 / 导入流程。
 
-const { parseShareInput, deriveKeys, rawKeyFromLink, decryptManifest, ManifestError } = require('./dc115');
+const {
+  parseShareInput, deriveKeys, rawKeyFromLink, decryptManifest, ManifestError, decodeHandoff, openGroupPost,
+} = require('./dc115');
 const { RelayClient, RelayError, describeRelayError, normalizeRelayBase } = require('./relay');
 const { Api115 } = require('./api115');
 const { ImportJob, STATUS_LABELS, DEFAULTS } = require('./runner');
@@ -108,6 +112,47 @@ function btn(label, onclick, cls = '') {
   return h('button', { class: `btn ${cls}`.trim(), type: 'button', onclick }, label);
 }
 
+// GROUPS_PROTOCOL.md §4 防回滚：记住本机见过的每个帖子的最高 revision，Relay 返回更旧的版本时拒绝。
+// 只存「Relay origin|群 ID/帖子 ID → 版本号」（Relay 本来就以明文保存它们），不存任何密钥或令牌；
+// 按写入顺序保留最近的若干条。键里带上规范化的 Relay origin（scheme://host[:port]），不同 Relay 上恰好
+// 同 ID 的群 / 帖子互不影响（2.7）。旧版不带 origin 的键读取时忽略、下次写入时清掉：沿用它们会让一个
+// Relay 的版本号影响另一个 Relay，正是要修的问题。
+const REVISIONS_KEY = 'groupRevisions';
+const REVISIONS_KEEP = 500;
+const REVISION_ORIGIN_RE = /^https?:\/\/[^\s|/?#@]{1,255}$/;
+const REVISION_KEY_RE = /^(https?:\/\/[^\s|/?#@]{1,255})\|[A-Za-z0-9]{12}\/[A-Za-z0-9]{12}$/;
+
+function revisionKey(origin, groupId, postId) {
+  if (typeof origin !== 'string' || !REVISION_ORIGIN_RE.test(origin)) return null;
+  const key = `${origin}|${groupId}/${postId}`;
+  return REVISION_KEY_RE.test(key) ? key : null;
+}
+
+function readRevisions(settings) {
+  const all = settings.get(REVISIONS_KEY, null);
+  const out = new Map();
+  if (!all || typeof all !== 'object' || Array.isArray(all)) return out;
+  for (const [k, v] of Object.entries(all)) if (REVISION_KEY_RE.test(k) && Number.isSafeInteger(v) && v > 0) out.set(k, v);
+  return out;
+}
+
+/** origin：RelayClient.base（normalizeRelayBase 的结果）。origin 不合法时返回 0，绝不退回到共享的键。 */
+function seenRevision(settings, origin, groupId, postId) {
+  const key = revisionKey(origin, groupId, postId);
+  return key ? readRevisions(settings).get(key) || 0 : 0;
+}
+
+function rememberRevision(settings, origin, groupId, postId, revision) {
+  const key = revisionKey(origin, groupId, postId);
+  if (!key || !Number.isSafeInteger(revision) || revision < 1) return;
+  const all = readRevisions(settings);
+  const best = Math.max(revision, all.get(key) || 0);
+  all.delete(key);
+  all.set(key, best); // 移到最后（最近）
+  const keep = [...all].slice(-REVISIONS_KEEP);
+  settings.set(REVISIONS_KEY, Object.fromEntries(keep));
+}
+
 class App {
   /**
    * @param {object} deps
@@ -134,6 +179,8 @@ class App {
       inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
       manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
       targetCid: null, verifiedCid: null, starting: false, error: '',
+      // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post}；card 为解密后的帖子卡片
+      group: null, card: null, groupError: '',
     };
   }
 
@@ -194,6 +241,7 @@ class App {
   /**
    * @param {object} [opts]
    * @param {string} [opts.text] 要打开的链接（替换当前状态）
+   * @param {string} [opts.group] 群组单帖交接载荷（#dc115g= 之后的部分，替换当前状态；总是先确认 Relay）
    * @param {boolean} [opts.auto] 立即解析
    * @param {boolean} [opts.fromHash] 链接来自页面地址 #dc115=…（任何网页都能构造）：连接 Relay 前先让用户确认
    * @param {'settings'} [opts.view]
@@ -202,7 +250,7 @@ class App {
     this.overlay.hidden = false;
     if (opts.view === 'settings') return this.showSettings();
     const job = this.s.job;
-    if (opts.text !== undefined) {
+    if (opts.text !== undefined || opts.group !== undefined) {
       if (job && job.state === 'running') {
         this.showProgress();
         this.flash('当前导入任务还在进行，请等它结束（或取消）后再打开新的分享链接');
@@ -212,20 +260,24 @@ class App {
       if (left) {
         const s = this.s;
         return this.showConfirm('打开新的分享链接', [
-          `当前导入任务还有 ${left} 项没有完成（等待、失败、分享方离线或登录失效）。`,
+          `当前导入任务还有 ${left} 项没有完成（等待、失败、${job.statusLabel('share_offline')}或登录失效）。`,
           '打开新的分享链接会放弃这个任务（已经导入到 115 的文件不受影响）。是否继续？',
         ], {
           cancel: '保留当前任务',
           ok: '放弃并打开新链接',
           onCancel: () => this.showProgress(),
-          onOk: () => (this.s === s ? this._openLink(opts) : undefined),
+          onOk: () => (this.s === s ? this._openIncoming(opts) : undefined),
         });
       }
-      return this._openLink(opts);
+      return this._openIncoming(opts);
     }
     if (this.s.job) return this.showProgress();
     if (this.view === 'settings' || this.view === 'confirm') return this.showInput();
     return this.render();
+  }
+
+  _openIncoming(opts) {
+    return opts.group !== undefined ? this._openGroup(opts.group) : this._openLink(opts);
   }
 
   _openLink({ text, auto, fromHash }) {
@@ -263,6 +315,95 @@ class App {
     }
   }
 
+  // ── 群组单帖交接（#dc115g=，GROUPS_PROTOCOL.md §8） ──────────────────────
+
+  /** 解码交接载荷 → 确认 Relay 主机名（确认之前不发任何请求）→ loadGroupPost()。 */
+  _openGroup(text) {
+    this._reset();
+    const handoff = decodeHandoff(text);
+    let relay = null;
+    if (!handoff.error) {
+      try {
+        relay = new RelayClient({ request: this.request, base: handoff.relay });
+      } catch (e) {
+        relay = null;
+      }
+    }
+    if (!relay) return this.showInput('群组交接链接无效或不完整，请回到群组网页重新发起秒存');
+    const s = this.s;
+    s.relay = relay;
+    s.group = {
+      groupId: handoff.group_id, postId: handoff.post_id, handoffToken: handoff.handoff_token,
+      encKey: handoff.enc_key, macKey: handoff.mac_key, post: null,
+    };
+    return this.showConfirm('群组帖子秒存', [
+      `来自群组网页的单帖秒存，将连接 Relay：${relay.host}，是否继续？`,
+      '只有确认后才会向这个地址发送请求。不认识这个地址请点“取消”。',
+    ], {
+      cancel: '取消',
+      ok: '继续',
+      onCancel: () => (this.s === s ? this.showInput() : undefined), // showInput 会丢掉交接状态（密钥与令牌）
+      onOk: () => (this.s === s ? this.loadGroupPost() : undefined),
+    });
+  }
+
+  /** 拉取帖子 → 防回滚检查 → 解密校验卡片与清单 → 勾选页。 */
+  async loadGroupPost() {
+    const stale = this._begin();
+    const s = this.s;
+    const g = s.group;
+    if (!g) return this.showInput();
+    s.groupError = '';
+    this.showGroupStatus();
+    try {
+      const post = await s.relay.getGroupPost(g.groupId, g.postId, g.handoffToken);
+      if (stale()) return undefined;
+      const seen = seenRevision(this.settings, s.relay.base, g.groupId, g.postId);
+      if (post.revision < seen) {
+        throw new Error(`Relay 返回的帖子是第 ${post.revision} 版，比本机之前见过的第 ${seen} 版更旧（可能被回滚），已拒绝`);
+      }
+      const { card, manifest } = await openGroupPost(g.encKey, {
+        groupId: g.groupId,
+        postId: g.postId,
+        authorMemberId: post.author_member_id,
+        revision: post.revision,
+        encryptedCard: post.encrypted_card,
+        encryptedManifest: post.encrypted_manifest,
+      });
+      if (stale()) return undefined;
+      rememberRevision(this.settings, s.relay.base, g.groupId, g.postId, post.revision);
+      const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+      g.post = {
+        seq: count(post.seq), revision: post.revision, onlineSeeders: count(post.online_seeders),
+        invalidReports: count(post.invalid_reports),
+      };
+      s.card = card;
+      s.manifest = manifest;
+      return this.showSelect();
+    } catch (e) {
+      if (stale()) return undefined;
+      s.groupError = `读取群组帖子失败：${errText(e)}`;
+      return this.showGroupStatus();
+    }
+  }
+
+  /** 群组帖子加载中 / 出错（view = 'group'）。关掉对话框再打开时原样显示。 */
+  showGroupStatus() {
+    const s = this.s;
+    if (!s.group) return this.showInput();
+    const relayInfo = h('div', { class: 'info' }, h('span', {}, 'Relay：', h('b', {}, s.relay.host)));
+    if (!s.groupError) {
+      return this.setView('group', '群组帖子秒存', [
+        relayInfo, h('div', { class: 'note' }, `正在连接 Relay（${s.relay.host}）读取群组帖子…`),
+      ], []);
+    }
+    return this.setView('group', '群组帖子秒存', [
+      relayInfo,
+      h('div', { class: 'error' }, s.groupError),
+      h('div', { class: 'note' }, '交接令牌 30 分钟内有效；过期或无法读取时，请回到群组网页重新发起秒存。'),
+    ], [btn('返回', () => this.showInput()), btn('重试', () => this.loadGroupPost(), 'primary')]);
+  }
+
   showConfirm(title, lines, { ok, cancel, onOk, onCancel }) {
     this.setView('confirm', title, lines.map((line) => h('div', { class: 'note' }, line)),
       [btn(cancel, onCancel), btn(ok, onOk, 'primary')]);
@@ -275,7 +416,7 @@ class App {
   render() {
     const views = {
       input: () => this.showInput(), password: () => this.showPassword(), select: () => this.showSelect(),
-      progress: () => this.showProgress(), settings: () => this.showSettings(),
+      progress: () => this.showProgress(), settings: () => this.showSettings(), group: () => this.showGroupStatus(),
     };
     return (views[this.view] || views.input)();
   }
@@ -299,6 +440,8 @@ class App {
   // ── 1. 输入链接 ────────────────────────────────────────────────────────
 
   showInput(error) {
+    // 输入页只处理分享链接：回到这里就丢掉群组交接状态（帖子密钥与交接令牌不再留在内存里）
+    if (this.s.group && !this.s.job) this._reset();
     const ta = h('textarea', {
       rows: 5,
       placeholder: '粘贴分享链接，例如：\nhttps://relay.example.com/s/aB3k9Xm2Qp7Z#k=…\ndc115://aB3k9Xm2Qp7Z#…\n或旧格式（每行一条）：115://路径|大小|sha1[|preid]',
@@ -425,16 +568,26 @@ class App {
     }
     if (s.targetCid === null) s.targetCid = String(this.getCurrentCid() || '0');
     const m = s.manifest;
+    const g = s.group;
     const totalSize = m.items.reduce((acc, it) => acc + it.size, 0);
+    // 群组帖子的标题在卡片里（清单 title 可能为空）；保种人数是 Relay 的实时快照
+    const title = g && s.card ? s.card.title : m.title;
+    const seeders = g && g.post ? g.post.onlineSeeders : null;
 
     const info = h('div', { class: 'info' },
-      m.title ? h('span', {}, '标题：', h('b', {}, m.title)) : null,
+      title ? h('span', {}, '标题：', h('b', {}, title)) : null,
+      g && g.post && g.post.seq ? h('span', {}, `群帖 #${g.post.seq}`) : null,
       h('span', {}, `${m.items.length} 个文件，${formatSize(totalSize)}`),
       s.legacy ? h('span', {}, '旧格式（无 Relay）') : h('span', {}, 'Relay：', h('b', {}, s.relay.host)),
-      !s.legacy && s.meta ? h('span', {}, s.meta.online ? `分享方在线（${s.meta.online_providers || 1}）` : '分享方离线') : null);
+      g && seeders !== null ? h('span', {}, seeders > 0 ? `保种者在线（${seeders}）` : '保种者离线') : null,
+      !s.legacy && !g && s.meta ? h('span', {}, s.meta.online ? `分享方在线（${s.meta.online_providers || 1}）` : '分享方离线') : null);
     const warns = [];
     if (s.legacy) warns.push(h('div', { class: 'warn' }, '旧格式链接没有分享方应答：只有 115 直接秒传或可用本地信息（整文件 / preid）应答的文件能成功。'));
-    else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
+    else if (g) {
+      if (seeders === 0) warns.push(h('div', { class: 'warn' }, '当前没有在线的保种者：需要区间校验的文件会标记为“保种者离线”，稍后可重试。'));
+      const reports = g.post ? g.post.invalidReports : null;
+      if (reports) warns.push(h('div', { class: 'warn' }, `有 ${reports} 位群成员反馈这个帖子在 115 上已失效，可能无法秒传。`));
+    } else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
 
     this.treeEl = h('div', { class: 'tree' });
     this.summaryEl = h('span', { class: 'note' });
@@ -577,10 +730,12 @@ class App {
       if (this.s !== s || this.view !== 'select') return undefined;
     }
     s.targetCid = cid;
+    const g = s.group;
     s.job = new ImportJob({
       api: this.api,
       relay: s.legacy ? null : s.relay,
-      share: s.legacy ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
+      share: s.legacy || g ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
+      group: g ? { groupId: g.groupId, postId: g.postId, handoffToken: g.handoffToken, macKey: g.macKey } : null,
       manifest: s.manifest,
       itemIds: items.map((it) => it.id),
       emptyDirs,
@@ -634,8 +789,9 @@ class App {
   updateRow(entry) {
     const refs = this.rowMap && this.rowMap.get(entry);
     if (!refs) return;
+    const job = this.s.job;
     refs.badge.className = `badge ${entry.status}`;
-    refs.badge.textContent = STATUS_LABELS[entry.status] || entry.status;
+    refs.badge.textContent = job ? job.statusLabel(entry.status) : STATUS_LABELS[entry.status] || entry.status;
     refs.msg.textContent = entry.message || '';
   }
 
@@ -663,7 +819,7 @@ class App {
     this.progressBar.style.width = `${c.total ? Math.round((done / c.total) * 100) : 100}%`;
     const parts = [`共 ${c.total} 个文件`];
     for (const key of ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired', 'pending']) {
-      if (c[key]) parts.push(`${STATUS_LABELS[key]} ${c[key]}`);
+      if (c[key]) parts.push(`${job.statusLabel(key)} ${c[key]}`);
     }
     if (job.dirs.length) parts.push(`空目录 ${job.dirs.filter((d) => d.status === 'success').length}/${job.dirs.length}`);
     this.progressSummary.replaceChildren(...parts.map((p) => h('span', {}, p)));

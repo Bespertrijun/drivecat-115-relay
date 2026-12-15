@@ -1,5 +1,5 @@
 'use strict';
-// 假 115 + 假 Relay（只用 Node 内置模块），供 runner / api115 测试使用。
+// 假 115 + 假 Relay（普通分享 / 群组单帖接口，只用 Node 内置模块），供 runner / api115 / ui 测试使用。
 // 假 115 用 node:crypto 独立计算 sig / token 并校验，ECC 用恒等变换（真实 ECC 另有 Python 交叉校验）。
 
 const nodeCrypto = require('node:crypto');
@@ -31,8 +31,9 @@ class Fake115 {
     this.loggedIn = true;
     this.nodes = new Map([['0', { id: '0', isDir: true, name: '', pid: null }]]);
     this.nextId = 5000;
-    this.behaviors = new Map(); // SHA1 大写 → { mode, range, expect }
+    this.behaviors = new Map(); // SHA1 大写 → { mode, range, expect, steps?, onWrong? }（见 init()）
     this.issued = new Map(); // SHA1 → 最近一次下发的 sign_key
+    this.stepAt = new Map(); // SHA1 → challenge 模式下当前是第几步（steps 的下标）
     this.raceNames = new Set(); // files/add 时“外部已创建”的目录名
     this.calls = [];
     this.inits = [];
@@ -148,14 +149,34 @@ class Fake115 {
     if (b.mode === 'instant') return create();
     if (b.mode === 'missing') return ok({ status: 1, statuscode: 0, bucket: 'b', object: 'o' });
     if (b.mode === 'weird') return ok({ status: 9, statusmsg: '奇怪的错误' });
-    if (b.mode === 'challenge' || b.mode === 'always7') {
-      const issued = this.issued.get(form.fileid);
-      if (b.mode === 'challenge' && form.sign_key && form.sign_key === issued && form.sign_val === b.expect.toUpperCase()) {
-        return create();
-      }
+    const issue = (range) => {
       const key = `sk${++this.keyCounter}`;
       this.issued.set(form.fileid, key);
-      return ok({ status: 7, statuscode: 701, sign_key: key, sign_check: `${b.range[0]}-${b.range[1]}` });
+      return ok({ status: 7, statuscode: 701, sign_key: key, sign_check: `${range[0]}-${range[1]}` });
+    };
+    if (b.mode === 'always7') return issue(b.range);
+    if (b.mode === 'challenge') {
+      // 要求区间校验（status 7），答对（sign_key 是最近下发的那个、sign_val 等于 expect）→ 秒传成功。可选：
+      //   steps：多步 [{range, expect} | {status: 1}, …]。答对一步就进入下一步：下一道题（115 合法地连续要求多轮校验），
+      //     或 {status: 1}（两轮之间文件在 115 上失效，改为要求真实上传）；全部答对 → 成功。不带 sign_key 的新握手从头开始。
+      //   onWrong：带了 sign_key 但答案不对时的回应。默认 'fail'：直接返回失败（status 0 + statusmsg，与真实 115
+      //     二次校验失败时一致，sign_key 随之作废）；'rechallenge'：原题再出一次（换新的 sign_key）。
+      const steps = b.steps || [{ range: b.range, expect: b.expect }];
+      let at = 0;
+      if (form.sign_key) {
+        at = this.stepAt.get(form.fileid) || 0;
+        const right = form.sign_key === this.issued.get(form.fileid) && form.sign_val === steps[at].expect.toUpperCase();
+        if (right) {
+          at += 1;
+          if (at === steps.length) return create();
+          if (steps[at].status === 1) return ok({ status: 1, statuscode: 0, bucket: 'b', object: 'o' });
+        } else if ((b.onWrong || 'fail') === 'fail') {
+          this.issued.delete(form.fileid);
+          return ok({ status: 0, statuscode: 701, statusmsg: '二次校验失败' });
+        }
+      }
+      this.stepAt.set(form.fileid, at);
+      return issue(steps[at].range);
     }
     return ok({ status: 0, statusmsg: 'unknown behavior' });
   }
@@ -225,4 +246,104 @@ function router(fake115, relay) {
   return { request, log };
 }
 
-module.exports = { Fake115, FakeRelay, router, IDENTITY_ECC, parseForm, sha1, md5 };
+/** GROUPS_PROTOCOL.md §4 封包：b64std(0x01 || nonce || AES-256-GCM(key, nonce, gzip(json), aad))。 */
+function seal(key, obj, aad, { version = 1 } = {}) {
+  const zlib = require('node:zlib');
+  const gz = zlib.gzipSync(Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj)));
+  const nonce = nodeCrypto.randomBytes(12);
+  const c = nodeCrypto.createCipheriv('aes-256-gcm', Buffer.from(key), nonce);
+  c.setAAD(Buffer.from(aad));
+  const ct = Buffer.concat([c.update(gz), c.final(), c.getAuthTag()]);
+  return Buffer.concat([Buffer.from([version]), nonce, ct]).toString('base64');
+}
+
+/** §8：b64u(紧凑 JSON {v, r, g, p, t, ek, mk})，键顺序固定。 */
+function encodeHandoff({ relay, groupId, postId, token, encKey, macKey, v = 1 }) {
+  const json = JSON.stringify({
+    v, r: relay, g: groupId, p: postId, t: token,
+    ek: Buffer.from(encKey).toString('base64url'), mk: Buffer.from(macKey).toString('base64url'),
+  });
+  return Buffer.from(json).toString('base64url');
+}
+
+/**
+ * 假 Relay 的群组单帖接口（GROUPS_PROTOCOL.md §8、§9.5–§9.6）：GET 帖子、群 challenge、challenge-feedback。
+ * 用 node:crypto 独立校验 X-Handoff-Token、帖子级 HMAC 与时间戳；按 avoid / 隔离挑保种者（取第一个可用的），
+ * 每次成功应答生成新的 provider_ref。
+ */
+class FakeGroupRelay {
+  constructor({ base, groupId, postId, token, macKey, now, post = {} }) {
+    Object.assign(this, { base, groupId, postId, token, macKey, now });
+    this.post = {
+      post_id: postId, seq: 7, author_member_id: 'Auth0rMid123', revision: 1, change_ver: 3, encrypted_card: '',
+      encrypted_manifest: '', manifest_size: 0, invalid_reports: 0, my_report: false, created_at: 1, updated_at: 1,
+      online_seeders: 1, ...post,
+    };
+    this.tokenValid = true;
+    this.seeders = []; // { name, answer(body) → sha1 }
+    this.refs = new Map(); // provider_ref → 保种者名
+    this.quarantined = new Set(); // 被 challenge-feedback 举报、在该帖上隔离的保种者
+    this.forced = new Map(); // item_id → [{status, error}]：选保种者之前直接返回
+    this.challenges = []; // { item_id, start, end, ts, avoid, macOk, seeder, ref }
+    this.feedback = [];
+    this.calls = [];
+    this.refCounter = 0;
+  }
+
+  addSeeder(name, answer) {
+    this.seeders.push({ name, answer: typeof answer === 'function' ? answer : () => answer });
+  }
+
+  fail(itemId, ...responses) {
+    this.forced.set(itemId, responses);
+  }
+
+  async handle(req) {
+    const url = new URL(req.url);
+    this.calls.push({ path: url.pathname, req });
+    const m = /^\/v1\/groups\/([^/]+)\/posts\/([^/]+)(\/challenge|\/challenge-feedback)?$/.exec(url.pathname);
+    if (!m || url.search || m[1] !== this.groupId) return json(404, { error: 'group_not_found' });
+    if (m[2] !== this.postId) return json(404, { error: 'post_not_found' });
+    if (req.method !== (m[3] ? 'POST' : 'GET')) return json(405, { error: 'method_not_allowed' });
+    if (!this.tokenValid || req.headers['X-Handoff-Token'] !== this.token || req.headers['X-Member-Secret'] !== undefined) {
+      return json(403, { error: 'invalid_handoff_token' });
+    }
+    if (!m[3]) return json(200, this.post);
+    const body = JSON.parse(req.body);
+    if (m[3] === '/challenge-feedback') {
+      this.feedback.push(body.provider_ref);
+      const name = this.refs.get(body.provider_ref);
+      if (name) this.quarantined.add(name);
+      return { status: 204, body: '' };
+    }
+    if (body.avoid !== undefined && (!Array.isArray(body.avoid) || body.avoid.length > 6)) {
+      return json(400, { error: 'invalid_request' });
+    }
+    const expectMac = nodeCrypto.createHmac('sha256', Buffer.from(this.macKey))
+      .update(`dc115-g-challenge-v1|${this.groupId}|${this.postId}|${body.item_id}|${body.start}|${body.end}|${body.ts}`)
+      .digest('hex');
+    const macOk = body.mac === expectMac;
+    const rec = { item_id: body.item_id, start: body.start, end: body.end, ts: body.ts, avoid: body.avoid, macOk, seeder: null, ref: null };
+    this.challenges.push(rec);
+    if (!macOk) return json(403, { error: 'challenge_rejected' });
+    const queue = this.forced.get(body.item_id) || [];
+    if (queue.length) {
+      const r = queue.shift();
+      return json(r.status, { error: r.error });
+    }
+    const avoided = new Set((body.avoid || []).map((ref) => this.refs.get(ref)));
+    const candidates = this.seeders.filter((s) => !avoided.has(s.name) && !this.quarantined.has(s.name));
+    if (!candidates.length) return json(503, { error: 'seed_offline' });
+    // 保种者按 §6 检查时间戳：MAC 对但时钟相差超过 300 秒 → clock_skew（Relay 换下一个，全都如此则返回 clock_skew）
+    if (Math.abs(Math.floor(this.now() / 1000) - body.ts) > 300) return json(403, { error: 'clock_skew' });
+    const seeder = candidates[0];
+    const ref = `ref${++this.refCounter}${seeder.name}`;
+    this.refs.set(ref, seeder.name);
+    Object.assign(rec, { seeder: seeder.name, ref });
+    return json(200, { sha1: seeder.answer(body), provider_ref: ref });
+  }
+}
+
+module.exports = {
+  Fake115, FakeRelay, FakeGroupRelay, router, IDENTITY_ECC, parseForm, sha1, md5, seal, encodeHandoff,
+};

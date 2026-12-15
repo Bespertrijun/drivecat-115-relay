@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>DriveCat 秒传群组</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/group.css">
+<script src="/static/group_early.js"></script>
+<script type="module" src="/static/group_app.mjs"></script>
+</head>
+<body>
+<main class="wrap">
+  <header class="top">
+    <h1>DriveCat 秒传群组</h1>
+    <span class="proto">dc115-group-v1</span>
+  </header>
+
+  <noscript><p class="alert">需要启用 JavaScript 才能使用群组网页。</p></noscript>
+  <p id="status" class="status" role="status" aria-live="polite">正在加载…</p>
+  <p id="error" class="alert" role="alert" hidden></p>
+  <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+
+  <details id="trust" class="card trust" open>
+    <summary>信任边界：使用前请了解</summary>
+    <ul>
+      <li><strong>零知识：</strong>Relay 只保存密文、凭证哈希和少量明文元数据（成员角色 / 状态、帖子序号、大小、时间、在线人数），看不到群名、公告、昵称、帖子标题和文件清单；这些内容只在你的浏览器里解密。</li>
+      <li><strong>踢人后不轮换密钥：</strong>被踢出的成员仍然持有群密钥，之后读不到新内容完全依赖 Relay 诚实执行权限检查；本网页的代码同样由 Relay 下发。站长必须保管好自建的 Relay 服务器。</li>
+      <li><strong>群主权限靠 Relay 保证：</strong>群内任何成员都能派生全部群级子密钥，因此「只有群主能发远程指令 / 拉取绑定码」等限制由 Relay 的权限检查保证，而不是密码学保证。</li>
+      <li><strong>本机凭证：</strong>成员凭证和群密钥只保存在本浏览器（localStorage）中，群密钥不会发送给任何服务器；在公共电脑上用完请在「我的」中清除，或先导出加密备份。</li>
+    </ul>
+  </details>
+
+  <section id="join-card" class="card" hidden>
+    <h2>加入群组 <span id="join-gid" class="mono"></span></h2>
+    <p class="hint">你打开的是一个群组邀请链接。网页端可以浏览帖子、反馈失效、交给油猴脚本秒存，但不能保种；保种与发帖请使用 DriveCat 插件。</p>
+    <p class="hint">邀请参数已从地址栏清除，只保存在本页内存中：刷新或关闭本页前请先完成加入，否则需要重新打开邀请链接。</p>
+    <form id="join-form" class="stack">
+      <label>昵称（1–32 个字）
+        <input id="join-nickname" type="text" autocomplete="off" spellcheck="false" maxlength="64" required>
+      </label>
+      <label>入群备注（可选，最多 200 字，需要审批时群主可见）
+        <textarea id="join-note" rows="2" maxlength="400"></textarea>
+      </label>
+      <div class="actions">
+        <button id="join-submit" type="submit" class="primary">加入群组</button>
+      </div>
+    </form>
+    <p id="join-error" class="field-error" hidden></p>
+  </section>
+
+  <section id="pending-card" class="card" hidden>
+    <h2>等待群主审批</h2>
+    <p>入群申请已提交。群主通过后本页会自动进入群组；也可以先关闭页面，之后再打开本群的网页地址。</p>
+    <p class="hint">申请凭证保存在本浏览器中。</p>
+    <div class="actions">
+      <button id="pending-refresh" type="button">立即刷新</button>
+      <button id="pending-withdraw" type="button" class="danger">撤回申请</button>
+    </div>
+  </section>
+
+  <section id="nocred-card" class="card" hidden>
+    <h2>需要邀请链接</h2>
+    <p>本浏览器还没有加入群组 <span id="nocred-gid" class="mono"></span>。请用群主或成员发给你的完整邀请链接（包含 <code>#i=…&amp;k=…</code>）打开本页，或在下方导入之前导出的凭证备份。</p>
+    <div id="nocred-groups-box" hidden>
+      <p class="hint">本浏览器已加入的其他群组：</p>
+      <ul id="nocred-groups" class="local-groups"></ul>
+    </div>
+  </section>
+
+  <section id="ended-card" class="card" hidden>
+    <h2 id="ended-title"></h2>
+    <p id="ended-text"></p>
+    <div class="actions">
+      <button id="ended-rejoin" type="button" class="primary" hidden>用邀请链接重新加入</button>
+      <button id="ended-forget" type="button" class="danger">清除本机凭证</button>
+    </div>
+  </section>
+
+  <section id="group-card" class="card" hidden>
+    <div class="share-head">
+      <h2 id="group-name"></h2>
+      <span id="my-role" class="badge"></span>
+    </div>
+    <p id="group-desc" class="prewrap"></p>
+    <div id="announcement" class="announcement" hidden>
+      <h3>公告</h3>
+      <p id="announcement-text" class="prewrap"></p>
+    </div>
+    <dl class="facts">
+      <div><dt>成员</dt><dd id="member-count"></dd></div>
+      <div><dt>帖子</dt><dd id="post-count"></dd></div>
+      <div><dt>清单存储</dt><dd id="storage"></dd></div>
+      <div><dt>群 ID</dt><dd id="group-id" class="mono"></dd></div>
+    </dl>
+    <p id="profile-warning" class="hint warn" hidden></p>
+  </section>
+
+  <nav id="tabs" class="tabs" hidden>
+    <button type="button" class="tab active" data-tab="posts">资源广场</button>
+    <button type="button" class="tab" data-tab="members">成员 <span id="pending-badge" class="count" hidden></span></button>
+    <button type="button" class="tab" data-tab="me">我的</button>
+    <span class="spacer"></span>
+    <span id="sync-state" class="sync"></span>
+    <button id="refresh-btn" type="button" class="link">刷新</button>
+  </nav>
+
+  <section id="posts-view" class="card" hidden>
+    <form id="filter-form" class="toolbar">
+      <input id="f-q" type="search" placeholder="搜索标题、简介、标签" aria-label="搜索">
+      <select id="f-tag" aria-label="按标签筛选"></select>
+      <select id="f-author" aria-label="按发布者筛选"></select>
+      <select id="f-sort" aria-label="排序">
+        <option value="updated">最近更新</option>
+        <option value="seq">最新发布</option>
+        <option value="online">保种人数</option>
+      </select>
+      <label class="check"><input id="f-online" type="checkbox"> 仅看在线</label>
+    </form>
+    <p id="posts-summary" class="hint"></p>
+    <p id="posts-warning" class="hint warn" hidden></p>
+    <ul id="post-list" class="post-list"></ul>
+    <p id="posts-empty" class="hint" hidden>还没有帖子。帖子由成员在 DriveCat 插件中发布。</p>
+  </section>
+
+  <section id="post-detail" class="card" hidden>
+    <p><button id="detail-back" type="button" class="link">← 返回列表</button></p>
+    <p id="detail-status" class="status" hidden></p>
+    <p id="detail-error" class="alert" hidden></p>
+    <div id="detail-body" hidden>
+      <div class="share-head">
+        <h2 id="d-title"></h2>
+        <span id="d-online" class="badge"></span>
+      </div>
+      <div id="d-tags" class="chips"></div>
+      <p id="d-desc" class="prewrap"></p>
+      <p id="d-change" class="hint prewrap" hidden></p>
+      <dl class="facts">
+        <div><dt>序号</dt><dd id="d-seq"></dd></div>
+        <div><dt>发布者</dt><dd id="d-author"></dd></div>
+        <div><dt>文件数</dt><dd id="d-files"></dd></div>
+        <div><dt>总大小</dt><dd id="d-size"></dd></div>
+        <div><dt>版本</dt><dd id="d-rev"></dd></div>
+        <div><dt>更新时间</dt><dd id="d-updated"></dd></div>
+        <div><dt>失效反馈</dt><dd id="d-reports"></dd></div>
+      </dl>
+      <p id="d-offline-hint" class="hint" hidden>当前没有在线保种者：只有 115 上已存在的文件可以直接秒传，其余文件需等保种者上线后再试。</p>
+      <div class="actions">
+        <button id="d-handoff" type="button" class="primary">用油猴脚本存到 115</button>
+        <button id="d-report" type="button"></button>
+        <button id="d-copy" type="button">复制帖子链接</button>
+      </div>
+      <p class="hint">「用油猴脚本存到 115」需要先安装 DriveCat 115 秒传油猴脚本并登录 115 网页版；网页端只交出这一个帖子的密钥，不会交出群密钥或你的成员凭证。</p>
+      <div id="handoff-box" class="handoff" hidden>
+        <p>交接链接已就绪：<a id="handoff-link" class="button primary" target="_blank" rel="noopener noreferrer">在新窗口打开 115.com 继续</a></p>
+        <p class="hint">该链接只包含这一个帖子的密钥和 30 分钟内有效的交接令牌，不包含群密钥或你的成员凭证。需要先安装 DriveCat 115 秒传油猴脚本并登录 115 网页版；脚本会请你确认 Relay 主机名 <span id="handoff-host" class="mono"></span>。没有安装脚本时请不要打开，否则交接参数会留在 115 页面的地址里。</p>
+      </div>
+      <p id="d-copy-hint" class="hint" hidden></p>
+      <input id="d-copy-box" class="link-box" type="text" readonly hidden aria-label="帖子链接">
+      <p class="hint">帖子链接（/g/群 ID?p=帖子 ID）不含任何密钥，只有已加入本群的浏览器能打开。</p>
+    </div>
+  </section>
+
+  <section id="tree-card" class="card" hidden>
+    <div class="tree-head">
+      <h2>文件列表</h2>
+      <div class="tree-tools">
+        <button id="expand-all" type="button" class="link">全部展开</button>
+        <button id="collapse-all" type="button" class="link">全部折叠</button>
+      </div>
+    </div>
+    <ul id="tree" class="tree"></ul>
+  </section>
+
+  <section id="members-view" class="card" hidden>
+    <div id="pending-section" hidden>
+      <h2>待审批 <span id="pending-count" class="count"></span></h2>
+      <ul id="pending-list" class="member-list"></ul>
+    </div>
+    <h2>成员 <span id="members-total" class="hint"></span></h2>
+    <ul id="member-list" class="member-list"></ul>
+    <p class="hint">网页端成员只浏览、不保种，因此总是显示为离线。</p>
+  </section>
+
+  <section id="me-view" hidden>
+    <div class="card">
+      <h2>我的资料</h2>
+      <dl class="facts">
+        <div><dt>昵称</dt><dd id="me-nickname"></dd></div>
+        <div><dt>身份</dt><dd id="me-role"></dd></div>
+        <div><dt>客户端</dt><dd id="me-client"></dd></div>
+        <div><dt>入群时间</dt><dd id="me-joined"></dd></div>
+        <div><dt>成员 ID</dt><dd id="me-id" class="mono"></dd></div>
+      </dl>
+      <form id="nick-form" class="row form-gap">
+        <input id="nick-input" type="text" autocomplete="off" spellcheck="false" maxlength="64" placeholder="新昵称（1–32 个字）" aria-label="新昵称">
+        <button type="submit">修改昵称</button>
+      </form>
+      <p id="nick-error" class="field-error" hidden></p>
+    </div>
+    <div class="card">
+      <h2>导出凭证备份</h2>
+      <p class="hint">备份包含本浏览器在此 Relay 上加入的全部群组凭证（成员凭证与群密钥），用你设置的口令加密（PBKDF2-SHA256 310000 次 + AES-256-GCM）。加密和下载都在本机完成，不会发送给服务器。请妥善保管备份文件和口令。</p>
+      <form id="export-form" class="stack">
+        <input id="export-pwd" type="password" autocomplete="new-password" placeholder="设置备份口令（至少 8 个字符）" aria-label="备份口令">
+        <input id="export-pwd2" type="password" autocomplete="new-password" placeholder="再次输入口令" aria-label="确认备份口令">
+        <div class="actions">
+          <button type="submit" class="primary">生成加密备份</button>
+          <a id="export-link" class="button" hidden>下载备份文件</a>
+        </div>
+      </form>
+      <p id="export-error" class="field-error" hidden></p>
+    </div>
+    <div class="card">
+      <h2>本机保存的群组</h2>
+      <ul id="local-groups" class="local-groups"></ul>
+      <p class="hint">群名是加密的，这里只列出群 ID。凭证只保存在本浏览器中。</p>
+    </div>
+    <div class="card">
+      <h2>退出与清除</h2>
+      <p id="leave-hint" class="hint"></p>
+      <div class="actions">
+        <button id="leave-btn" type="button" class="danger">退出群组</button>
+        <button id="forget-btn" type="button">清除本机凭证</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="import-card" class="card" hidden>
+    <h2>导入凭证备份</h2>
+    <p class="hint">选择之前导出的备份文件（或粘贴其内容）并输入备份口令。解密在本机完成，不会发送给服务器；同一群组的本机凭证会被覆盖。</p>
+    <form id="import-form" class="stack">
+      <input id="import-file" type="file" accept=".json,application/json" aria-label="备份文件">
+      <textarea id="import-text" rows="3" spellcheck="false" placeholder="或把备份文件的内容粘贴到这里" aria-label="备份内容"></textarea>
+      <input id="import-pwd" type="password" autocomplete="current-password" placeholder="备份口令" aria-label="备份口令">
+      <div class="actions"><button type="submit" class="primary">导入</button></div>
+    </form>
+    <p id="import-error" class="field-error" hidden></p>
+  </section>
+
+  <dialog id="confirm-dialog">
+    <h2 id="cd-title"></h2>
+    <p id="cd-text" class="prewrap"></p>
+    <div id="cd-options" class="stack"></div>
+    <div class="actions">
+      <button id="cd-cancel" type="button">取消</button>
+      <button id="cd-ok" type="button" class="danger">确定</button>
+    </div>
+  </dialog>
+
+  <footer class="foot">群资料、昵称、帖子与文件清单都在浏览器本地解密。邀请链接 # 之后的内容读取后会立即从地址栏清除；群密钥永远不会发送给任何服务器，邀请码只在入群时发送给本 Relay。</footer>
+</main>
+</body>
+</html>
