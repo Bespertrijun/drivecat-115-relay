@@ -183,4 +183,11 @@ dialog h2 { font-size: 17px; margin: 0 0 8px; }
 @media (max-width: 560px) {
   .toolbar select { max-width: none; flex: 1 1 40%; }
   .member .ops { flex-basis: 100%; }
+  #post-detail .actions > * { flex-grow: 1; text-align: center; }
+  #post-detail .actions.has-install::after {
+    content: "";
+    flex-basis: 100%;
+    margin-block: 4px;
+    border-top: 1px solid var(--border);
+  }
 }

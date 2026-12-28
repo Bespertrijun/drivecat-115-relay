@@ -175,7 +175,11 @@ function fullLink() {
 function setupActions() {
   $('open-115').href = dc.handoffUrl(fullLink());
   const install = $('install-script');
-  if (install) install.href = 'https://raw.githubusercontent.com/Bespertrijun/drivecat-115-relay/main/clients/userscript/dist/dc115-rapid.user.js';
+  if (install) {
+    install.href = dc.USERSCRIPT_INSTALL_URL;
+    install.hidden = false;
+    install.parentElement?.classList.add('has-install');
+  }
   $('copy-link').addEventListener('click', copyLink);
   $('expand-all').addEventListener('click', () => toggleAll(true));
   $('collapse-all').addEventListener('click', () => toggleAll(false));

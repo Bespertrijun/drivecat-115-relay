@@ -152,8 +152,9 @@
         <button id="d-handoff" type="button" class="primary">用油猴脚本存到 115</button>
         <button id="d-report" type="button"></button>
         <button id="d-copy" type="button">复制帖子链接</button>
+        <a id="install-script" class="button" target="_blank" rel="noopener noreferrer" hidden>安装油猴脚本</a>
       </div>
-      <p class="hint">「用油猴脚本存到 115」需要先安装 DriveCat 115 秒传油猴脚本并登录 115 网页版；网页端只交出这一个帖子的密钥，不会交出群密钥或你的成员凭证。</p>
+      <p class="hint">「用油猴脚本存到 115」需先安装 Tampermonkey 或 Violentmonkey 扩展，再通过「安装油猴脚本」（GitHub 官方仓库）安装并启用脚本、登录 115 网页版；网页端只交出这一个帖子的密钥，不会交出群密钥或你的成员凭证。</p>
       <div id="handoff-box" class="handoff" hidden>
         <p>交接链接已就绪：<a id="handoff-link" class="button primary" target="_blank" rel="noopener noreferrer">在新窗口打开 115.com 继续</a></p>
         <p class="hint">该链接只包含这一个帖子的密钥和 30 分钟内有效的交接令牌，不包含群密钥或你的成员凭证。需要先安装 DriveCat 115 秒传油猴脚本并登录 115 网页版；脚本会请你确认 Relay 主机名 <span id="handoff-host" class="mono"></span>。没有安装脚本时请不要打开，否则交接参数会留在 115 页面的地址里。</p>

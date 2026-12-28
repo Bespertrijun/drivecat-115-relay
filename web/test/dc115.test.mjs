@@ -425,3 +425,34 @@ test('base64 helpers', () => {
   assert.throws(() => dc.b64Decode('ab\ncd=='), { code: 'bad_base64' });
   assert.throws(() => dc.b64uDecode('ab+c'), { code: 'bad_base64' });
 });
+
+test('userscript install entry stays synced, hidden until wired, and carries no share data', () => {
+  const url = new URL(dc.USERSCRIPT_INSTALL_URL);
+  assert.equal(url.protocol, 'https:');
+  assert.equal(url.search, '');
+  assert.equal(url.hash, '');
+
+  const meta = readFileSync(new URL('../../clients/userscript/src/metadata.txt', import.meta.url), 'utf8');
+  for (const key of ['@updateURL', '@downloadURL']) {
+    const m = meta.match(new RegExp(`^//\\s*${key}\\s+(\\S+)`, 'm'));
+    assert.ok(m, `metadata.txt missing ${key}`);
+    assert.equal(dc.USERSCRIPT_INSTALL_URL, m[1], `USERSCRIPT_INSTALL_URL must match ${key}`);
+  }
+
+  for (const [htmlFile, jsFile] of [['index.html', 'app.mjs'], ['group.html', 'group_app.mjs']]) {
+    const html = readFileSync(new URL(`../static/${htmlFile}`, import.meta.url), 'utf8');
+    const tagMatch = html.match(/<a\b[^>]*\bid="install-script"[^>]*>/);
+    assert.ok(tagMatch, `${htmlFile} missing #install-script`);
+    const tag = tagMatch[0];
+    assert.match(tag, /\btarget="_blank"/, `${htmlFile} #install-script must open in a new tab`);
+    assert.match(tag, /\brel="[^"]*\bnoopener\b[^"]*"/, `${htmlFile} #install-script missing noopener`);
+    assert.match(tag, /\brel="[^"]*\bnoreferrer\b[^"]*"/, `${htmlFile} #install-script missing noreferrer`);
+    assert.match(tag, /\bhidden\b/, `${htmlFile} #install-script must start hidden to avoid a dead button under stale JS`);
+    assert.doesNotMatch(tag, /\bhref=/, `${htmlFile} #install-script must not hardcode an external href in HTML`);
+
+    const js = readFileSync(new URL(`../static/${jsFile}`, import.meta.url), 'utf8');
+    assert.match(js, /install\.href\s*=\s*dc\.USERSCRIPT_INSTALL_URL/, `${jsFile} must wire dc.USERSCRIPT_INSTALL_URL`);
+    assert.match(js, /install\.hidden\s*=\s*false/, `${jsFile} must unhide #install-script after wiring href`);
+    assert.match(js, /classList\.add\('has-install'\)/, `${jsFile} must mark actions container with has-install`);
+  }
+});

@@ -248,6 +248,10 @@ export function handoffUrl(link) {
   return `https://115.com/#dc115=${encodeURIComponent(link)}`;
 }
 
+/** Official userscript install URL (must stay in sync with clients/userscript/src/metadata.txt). */
+export const USERSCRIPT_INSTALL_URL =
+  'https://raw.githubusercontent.com/Bespertrijun/drivecat-115-relay/main/clients/userscript/dist/dc115-rapid.user.js';
+
 // ---------- key derivation (§2) ----------
 
 /**

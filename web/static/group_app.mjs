@@ -644,6 +644,12 @@ function bind() {
   $('d-handoff').addEventListener('click', onHandoff);
   $('d-report').addEventListener('click', onReport);
   $('d-copy').addEventListener('click', onCopy);
+  const install = $('install-script');
+  if (install) {
+    install.href = dc.USERSCRIPT_INSTALL_URL;
+    install.hidden = false;
+    install.parentElement?.classList.add('has-install');
+  }
   // Opening the link once is enough; the hand-off keys do not stay on the page.
   $('handoff-link').addEventListener('click', () => setTimeout(clearHandoff, 0));
   $('expand-all').addEventListener('click', () => { for (const d of $('tree').querySelectorAll('details')) d.open = true; });
