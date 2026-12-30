@@ -8,9 +8,10 @@ const {
   parseShareInput, deriveKeys, rawKeyFromLink, decryptManifest, ManifestError, decodeHandoff, openGroupPost,
 } = require('./dc115');
 const { RelayClient, RelayError, describeRelayError, normalizeRelayBase } = require('./relay');
-const { Api115 } = require('./api115');
+const { Api115, AuthExpiredError } = require('./api115');
 const { ImportJob, STATUS_LABELS, DEFAULTS } = require('./runner');
 const { buildTree, Selection, formatSize } = require('./tree');
+const { toHex } = require('./bytes');
 
 const CSS = `
 :host { all: initial; }
@@ -18,13 +19,25 @@ const CSS = `
   border-radius: 18px; background: #2777f8; color: #fff; font: 13px/1.4 system-ui, sans-serif;
   box-shadow: 0 2px 8px rgba(0,0,0,.25); cursor: pointer; }
 .fab:hover { background: #1a66e0; }
-.overlay { position: fixed; inset: 0; z-index: 2147483001; background: rgba(0,0,0,.35); display: flex;
-  align-items: center; justify-content: center; color: #222;
+.notice { position: fixed; left: 24px; bottom: 24px; z-index: 2147483001; width: min(380px, calc(100vw - 48px));
+  background: #fff; color: #222; border: 1px solid #e5e7eb; border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0,0,0,.18);
+  font: 13px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+.notice[hidden] { display: none; }
+.notice-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px 6px; }
+.notice-title { flex: 1; font-weight: 600; font-size: 14px; }
+.notice-body { padding: 0 12px 10px; color: #444; }
+.notice-foot { display: flex; gap: 8px; justify-content: flex-end; align-items: center;
+  padding: 8px 12px; border-top: 1px solid #eee; flex-wrap: wrap; }
+.overlay { position: fixed; right: 20px; bottom: 20px; z-index: 2147483002; pointer-events: none; color: #222;
   font: 13px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
 .overlay[hidden] { display: none; }
-.dialog { width: min(780px, 94vw); max-height: 88vh; background: #fff; border-radius: 8px; display: flex;
-  flex-direction: column; box-shadow: 0 8px 32px rgba(0,0,0,.3); }
-.head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #eee; }
+.dialog { pointer-events: auto; width: min(460px, calc(100vw - 40px)); max-height: min(78vh, 680px);
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; display: flex; flex-direction: column;
+  box-shadow: 0 8px 32px rgba(0,0,0,.22); }
+.head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #eee;
+  cursor: move; user-select: none; }
+.head button { cursor: pointer; }
 .title { flex: 1; font-weight: 600; font-size: 15px; }
 .icon { border: none; background: none; font: inherit; cursor: pointer; color: #666; padding: 2px 6px; }
 .icon:hover { color: #000; }
@@ -32,7 +45,7 @@ const CSS = `
 .foot { display: flex; gap: 8px; justify-content: flex-end; align-items: center; padding: 10px 14px;
   border-top: 1px solid #eee; flex-wrap: wrap; }
 .foot .spacer { flex: 1; }
-.btn { padding: 6px 14px; border: 1px solid #ccc; border-radius: 4px; background: #fff; cursor: pointer; font: inherit; }
+.btn { padding: 6px 12px; border: 1px solid #ccc; border-radius: 4px; background: #fff; cursor: pointer; font: inherit; }
 .btn.primary { background: #2777f8; border-color: #2777f8; color: #fff; }
 .btn:disabled { opacity: .5; cursor: default; }
 textarea, input.text { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid #ccc;
@@ -43,20 +56,31 @@ textarea { resize: vertical; }
 .error { color: #d93025; margin: 8px 0; white-space: pre-wrap; word-break: break-all; }
 .warn { color: #8a4b00; background: #fff4e5; padding: 6px 8px; border-radius: 4px; margin: 6px 0; }
 .note { color: #888; font-size: 12px; margin-top: 8px; }
-.info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; color: #444; }
+.info { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 8px; color: #444; }
 .info b { font-weight: 600; }
-.tree { border: 1px solid #eee; border-radius: 4px; max-height: 44vh; overflow: auto; padding: 4px 0; }
+.tree { border: 1px solid #eee; border-radius: 4px; max-height: 34vh; overflow: auto; padding: 4px 0; }
 .row { display: flex; align-items: center; gap: 6px; padding: 2px 8px; white-space: nowrap; }
 .row:hover { background: #f5f8ff; }
 .caret { width: 14px; cursor: pointer; color: #888; user-select: none; text-align: center; flex: none; }
 .name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
 .size { color: #888; font-size: 12px; flex: none; }
-.target { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.target input.text { width: 220px; }
-.path { color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 120px; }
+.target { display: flex; align-items: center; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+.target-sub { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.target-sub input.text { width: 170px; }
+.path { color: #333; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 100px; }
+.hint { color: #888; font-size: 12px; }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 8px; font-size: 12px; }
+.crumb { border: none; background: #f3f4f6; color: #2777f8; border-radius: 4px; padding: 2px 8px; cursor: pointer; font: inherit; }
+.crumb:hover { background: #e5e7eb; }
+.crumb.current { background: #e8f0fe; color: #1967d2; font-weight: 600; }
+.picker-list { border: 1px solid #eee; border-radius: 4px; max-height: 38vh; overflow: auto; }
+.picker-row { display: flex; align-items: center; gap: 8px; width: 100%; border: none; border-bottom: 1px solid #f3f3f3;
+  background: #fff; padding: 7px 10px; text-align: left; cursor: pointer; font: inherit; color: #222; }
+.picker-row:hover { background: #f5f8ff; }
+.picker-row:last-child { border-bottom: none; }
 .bar { height: 6px; background: #eee; border-radius: 3px; overflow: hidden; margin: 6px 0 10px; }
 .bar > div { height: 100%; background: #2777f8; width: 0; transition: width .2s; }
-.list { border: 1px solid #eee; border-radius: 4px; max-height: 48vh; overflow: auto; }
+.list { border: 1px solid #eee; border-radius: 4px; max-height: 38vh; overflow: auto; }
 .item { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 8px; border-bottom: 1px solid #f3f3f3; }
 .item .msg { grid-column: 1 / span 2; color: #888; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
 .item .msg:empty { display: none; }
@@ -153,6 +177,52 @@ function rememberRevision(settings, origin, groupId, postId, revision) {
   settings.set(REVISIONS_KEY, Object.fromEntries(keep));
 }
 
+const PENDING_HANDOFF_KEY = 'pendingHandoff';
+const PENDING_HANDOFF_TTL_MS = 10 * 60 * 1000;
+const PENDING_FUTURE_SKEW_MS = 60 * 1000;
+const DIR_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+
+function randomId() {
+  const c = globalThis.crypto;
+  if (c && typeof c.getRandomValues === 'function') {
+    const buf = new Uint8Array(8);
+    c.getRandomValues(buf);
+    return toHex(buf);
+  }
+  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function readPendingHandoff(settings, nowMs = Date.now()) {
+  const raw = settings.get(PENDING_HANDOFF_KEY, null);
+  if (raw === null || raw === undefined) return null;
+  const valid = raw && typeof raw === 'object' && !Array.isArray(raw)
+    && raw.v === 1
+    && typeof raw.id === 'string' && raw.id.length > 0 && raw.id.length <= 64
+    && (raw.kind === 'link' || raw.kind === 'group')
+    && typeof raw.value === 'string' && raw.value.length > 0
+    && Number.isSafeInteger(raw.savedAt) && raw.savedAt > 0
+    && raw.savedAt <= nowMs + PENDING_FUTURE_SKEW_MS
+    && nowMs - raw.savedAt <= PENDING_HANDOFF_TTL_MS;
+  if (!valid) {
+    settings.set(PENDING_HANDOFF_KEY, null);
+    return null;
+  }
+  return { id: raw.id, kind: raw.kind, value: raw.value, savedAt: raw.savedAt };
+}
+
+function writePendingHandoff(settings, kind, value, nowMs = Date.now()) {
+  const rec = { v: 1, id: randomId(), kind, value, savedAt: Math.floor(nowMs) };
+  settings.set(PENDING_HANDOFF_KEY, rec);
+  return rec;
+}
+
+function clearPendingHandoff(settings, expectedId = null) {
+  const cur = settings.get(PENDING_HANDOFF_KEY, null);
+  if (cur === null || cur === undefined) return;
+  if (expectedId !== null && (!cur || typeof cur !== 'object' || Array.isArray(cur) || cur.id !== expectedId)) return;
+  settings.set(PENDING_HANDOFF_KEY, null);
+}
+
 class App {
   /**
    * @param {object} deps
@@ -160,25 +230,41 @@ class App {
    * @param {{get:(k:string,d:any)=>any, set:(k:string,v:any)=>void}} deps.settings
    * @param {()=>string} [deps.getCurrentCid]
    * @param {Api115} [deps.api] 测试时注入
+   * @param {()=>number} [deps.now] 毫秒时间戳
+   * @param {()=>boolean} [deps.isPortalPage] 是否停留在 115 官网/入口页
+   * @param {()=>void} [deps.enterPortal] 点击“进入115生活”时的跳转回调
+   * @param {number} [deps.cidPollMs] 选文件界面轮询网页当前目录 cid 的间隔（默认 600ms，0 表示关闭）
    */
-  constructor({ request, settings, getCurrentCid, api }) {
+  constructor({ request, settings, getCurrentCid, api, now, isPortalPage, enterPortal, cidPollMs } = {}) {
     this.request = request;
     this.settings = settings;
     this.getCurrentCid = getCurrentCid || (() => '0');
     this.api = api || new Api115({ request });
+    this.now = now || (() => Date.now());
+    this.isPortalPage = isPortalPage || (() => false);
+    this.enterPortal = enterPortal || null;
+    this.cidPollMs = cidPollMs === undefined ? 600 : cidPollMs;
     this.s = this._fresh();
     this.view = 'input';
+    this._settingsBack = 'input';
     this._summaryQueued = false;
     // 代号：每次开始 parse / unlock、每次换掉状态都 +1。异步步骤 await 回来后代号变了就放弃，
     // 不把上一个链接的清单 / 密钥写进新链接的状态。
     this._gen = 0;
+    this._pendingLogin = null;
+    this._loginGen = 0;
+    this._cidTimer = null;
+    this._lastPageCid = null;
+    this._selectControls = null;
   }
 
   _fresh() {
     return {
       inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
       manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
-      targetCid: null, verifiedCid: null, starting: false, error: '',
+      targetCid: null, verifiedCid: null, followPageCid: true,
+      pickerCid: '0', pickerPath: [], pickerDirs: null, pickerLoading: false, pickerError: '',
+      starting: false, error: '',
       // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post}；card 为解密后的帖子卡片
       group: null, card: null, groupError: '',
     };
@@ -222,20 +308,319 @@ class App {
     this.host = h('div', { id: 'dc115-rapid-host' });
     const root = this.host.attachShadow({ mode: 'closed' });
     this.fab = h('button', { class: 'fab', type: 'button', onclick: () => this.open() }, '秒传导入');
+    this.noticeTitleEl = h('div', { class: 'notice-title' });
+    this.noticeBodyEl = h('div', { class: 'notice-body' });
+    this.noticeFootEl = h('div', { class: 'notice-foot' });
+    this.noticeEl = h('div', { class: 'notice', role: 'status', hidden: true },
+      h('div', { class: 'notice-head' }, this.noticeTitleEl,
+        h('button', { class: 'icon', type: 'button', title: '关闭', onclick: () => this.dismissLoginNotice() }, '×')),
+      this.noticeBodyEl, this.noticeFootEl);
     this.titleEl = h('div', { class: 'title' }, 'dc115 秒传导入');
     this.bodyEl = h('div', { class: 'body' });
     this.footEl = h('div', { class: 'foot' });
+    const head = h('div', { class: 'head' }, this.titleEl,
+      h('button', { class: 'icon', type: 'button', title: '设置', onclick: () => this.showSettings() }, '设置'),
+      h('button', { class: 'icon', type: 'button', title: '关闭', onclick: () => this.close() }, '×'));
+    if (typeof window !== 'undefined' && typeof head.addEventListener === 'function') {
+      head.addEventListener('mousedown', (ev) => {
+        if (ev.button !== 0 || (ev.target && ev.target.tagName === 'BUTTON')) return;
+        if (typeof this.overlay.getBoundingClientRect !== 'function') return;
+        const rect = this.overlay.getBoundingClientRect();
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const origLeft = rect.left;
+        const origTop = rect.top;
+        const onMove = (me) => {
+          const maxX = Math.max(0, (window.innerWidth || 800) - rect.width);
+          const maxY = Math.max(0, (window.innerHeight || 600) - rect.height);
+          const nx = Math.min(maxX, Math.max(0, origLeft + me.clientX - startX));
+          const ny = Math.min(maxY, Math.max(0, origTop + me.clientY - startY));
+          this.overlay.style.left = `${nx}px`;
+          this.overlay.style.top = `${ny}px`;
+          this.overlay.style.right = 'auto';
+          this.overlay.style.bottom = 'auto';
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      });
+    }
     this.overlay = h('div', { class: 'overlay', hidden: true },
-      h('div', { class: 'dialog', role: 'dialog' },
-        h('div', { class: 'head' }, this.titleEl,
-          h('button', { class: 'icon', type: 'button', title: '设置', onclick: () => this.showSettings() }, '设置'),
-          h('button', { class: 'icon', type: 'button', title: '关闭', onclick: () => this.close() }, '×')),
-        this.bodyEl, this.footEl));
-    this.overlay.addEventListener('click', (ev) => {
-      if (ev.target === this.overlay) this.close();
-    });
-    root.append(h('style', { text: CSS }), this.fab, this.overlay);
+      h('div', { class: 'dialog', role: 'dialog' }, head, this.bodyEl, this.footEl));
+    root.append(h('style', { text: CSS }), this.fab, this.noticeEl, this.overlay);
     (document.body || document.documentElement).append(this.host);
+  }
+
+  async _checkLogin() {
+    try {
+      await this.api.login();
+      return this.isPortalPage() ? { status: 'portal' } : { status: 'logged_in' };
+    } catch (e) {
+      if (e instanceof AuthExpiredError) return { status: 'logged_out', error: e };
+      return { status: 'error', error: e };
+    }
+  }
+
+  _describeIncoming(opts) {
+    if (opts.group !== undefined) {
+      const handoff = decodeHandoff(opts.group);
+      let relay = null;
+      if (!handoff.error) {
+        try {
+          relay = new RelayClient({ request: this.request, base: handoff.relay });
+        } catch (e) {
+          relay = null;
+        }
+      }
+      if (!relay) return { valid: false, kind: 'group', error: '群组交接链接无效或不完整，请回到群组网页重新发起秒存' };
+      return { valid: true, kind: 'group', value: opts.group, relayHost: relay.host, label: `来自 ${relay.host} 的群组帖子` };
+    }
+    const r = parseShareInput(opts.text);
+    if (r.error) return { valid: false, kind: 'link', error: linkErrorText(r) };
+    const host = this._relayHostFor(opts.text);
+    return { valid: true, kind: 'link', value: opts.text, relayHost: host, label: host ? `来自 ${host} 的分享链接` : '待导入的分享链接' };
+  }
+
+  _hideLoginNotice() {
+    this._pendingLogin = null;
+    this.noticeEl.hidden = true;
+    this.updateFab();
+  }
+
+  dismissLoginNotice() {
+    const p = this._pendingLogin;
+    this._loginGen++;
+    if (p && p.id) clearPendingHandoff(this.settings, p.id);
+    this._hideLoginNotice();
+  }
+
+  _renderLoginNotice() {
+    const p = this._pendingLogin;
+    if (!p) {
+      this.noticeEl.hidden = true;
+      this.updateFab();
+      return;
+    }
+    let title;
+    const body = [];
+    const foot = [];
+    if (p.mode === 'invalid') {
+      title = '无法打开链接';
+      body.push(h('div', { class: 'error' }, p.feedback));
+      foot.push(btn('关闭', () => this.dismissLoginNotice()));
+    } else if (p.mode === 'portal') {
+      title = '请先进入 115 网盘页面';
+      body.push(h('div', {}, p.opts
+        ? `检测到已登录 115，但当前仍停留在入口页。已暂存${p.label}，请先点击「进入115生活」进入网盘页面，进入后将自动继续。`
+        : '检测到已登录 115，但当前仍停留在入口页。请先点击「进入115生活」进入网盘页面后再使用秒传导入。'));
+      if (p.feedback) body.push(h('div', { class: 'error' }, p.feedback));
+      const enter = btn('进入115生活', () => (this.enterPortal ? this.enterPortal() : this.checkPendingLogin({ silent: false })), 'primary');
+      foot.push(btn(p.opts ? '取消' : '关闭', () => this.dismissLoginNotice()), enter);
+    } else if (p.mode === 'logged_out') {
+      title = '请先登录 115 网页版';
+      body.push(h('div', {}, p.opts
+        ? `已暂存${p.label}，请先在当前页面扫码或登录 115 账号，登录后将自动继续。`
+        : '请先在当前页面扫码或登录 115 账号，登录后即可使用秒传导入。'));
+      if (p.feedback) body.push(h('div', { class: 'error' }, p.feedback));
+      const label = p.checking ? '检测中…' : (p.opts ? '我已登录，继续' : '我已登录');
+      const primary = btn(label, () => this.checkPendingLogin({ silent: false }), 'primary');
+      if (p.checking) primary.disabled = true;
+      foot.push(btn(p.opts ? '取消' : '关闭', () => this.dismissLoginNotice()), primary);
+    } else {
+      title = '无法确认 115 登录状态';
+      body.push(h('div', {}, p.opts
+        ? `已暂存${p.label}，检查 115 登录状态时出错；若确认已登录，可直接打开或重试检测。`
+        : '检查 115 登录状态时出错；若确认已登录，可直接打开或重试检测。'));
+      if (p.feedback) body.push(h('div', { class: 'error' }, p.feedback));
+      const primary = btn(p.checking ? '检测中…' : '重试检测', () => this.checkPendingLogin({ silent: false }), 'primary');
+      if (p.checking) primary.disabled = true;
+      foot.push(
+        btn(p.opts ? '取消' : '关闭', () => this.dismissLoginNotice()),
+        btn('仍要打开', () => this._forceOpenPending()),
+        primary,
+      );
+    }
+    this.noticeTitleEl.textContent = title;
+    this.noticeBodyEl.replaceChildren(...body);
+    this.noticeFootEl.replaceChildren(...foot);
+    this.noticeEl.hidden = false;
+    this.updateFab();
+  }
+
+  _forceOpenPending() {
+    const p = this._pendingLogin;
+    if (!p) return undefined;
+    this._loginGen++;
+    if (p.id) clearPendingHandoff(this.settings, p.id);
+    this._hideLoginNotice();
+    this.overlay.hidden = false;
+    return p.opts ? this._openIncoming(p.opts) : this.showInput();
+  }
+
+  _holdForLogin(opts, checkResult) {
+    this.overlay.hidden = true;
+    if (opts && (opts.text !== undefined || opts.group !== undefined)) {
+      const info = this._describeIncoming(opts);
+      if (!info.valid) {
+        this._pendingLogin = {
+          id: null,
+          opts: null,
+          label: '',
+          savedAt: 0,
+          mode: 'invalid',
+          checking: false,
+          feedback: info.error,
+        };
+        this._renderLoginNotice();
+        return;
+      }
+      this._reset();
+      this.view = 'input';
+      const rec = writePendingHandoff(this.settings, info.kind, info.value, this.now());
+      this._pendingLogin = {
+        id: rec.id,
+        opts: { ...opts },
+        label: info.label,
+        savedAt: rec.savedAt,
+        mode: checkResult.status === 'portal' ? 'portal' : checkResult.status === 'logged_out' ? 'logged_out' : 'check_error',
+        checking: false,
+        feedback: checkResult.status === 'error' ? errText(checkResult.error) : '',
+      };
+      this._renderLoginNotice();
+      return;
+    }
+    this._pendingLogin = {
+      id: null,
+      opts: null,
+      label: '',
+      savedAt: 0,
+      mode: checkResult.status === 'portal' ? 'portal' : checkResult.status === 'logged_out' ? 'logged_out' : 'check_error',
+      checking: false,
+      feedback: checkResult.status === 'error' ? errText(checkResult.error) : '',
+    };
+    this._renderLoginNotice();
+  }
+
+  async _openIncomingChecked(opts) {
+    const gen = ++this._loginGen;
+    const res = await this._checkLogin();
+    if (gen !== this._loginGen) return undefined;
+    if (res.status !== 'logged_in') {
+      this._holdForLogin(opts, res);
+      return undefined;
+    }
+    clearPendingHandoff(this.settings);
+    this._hideLoginNotice();
+    this.overlay.hidden = false;
+    return this._openIncoming(opts);
+  }
+
+  async resumePendingHandoff() {
+    const stored = readPendingHandoff(this.settings, this.now());
+    if (!stored) return undefined;
+    return this._resumeStoredHandoff(stored);
+  }
+
+  async _resumeStoredHandoff(stored) {
+    const opts = stored.kind === 'group'
+      ? { group: stored.value, fromHash: true }
+      : { text: stored.value, auto: true, fromHash: true };
+    const info = this._describeIncoming(opts);
+    if (!info.valid) {
+      clearPendingHandoff(this.settings, stored.id);
+      return undefined;
+    }
+    const gen = ++this._loginGen;
+    const res = await this._checkLogin();
+    if (gen !== this._loginGen) return undefined;
+    const latest = readPendingHandoff(this.settings, this.now());
+    if (!latest || latest.id !== stored.id) {
+      this._hideLoginNotice();
+      return undefined;
+    }
+    if (res.status === 'logged_in') {
+      clearPendingHandoff(this.settings, stored.id);
+      this._hideLoginNotice();
+      this.overlay.hidden = false;
+      return this._openIncoming(opts);
+    }
+    this.overlay.hidden = true;
+    this._reset();
+    this.view = 'input';
+    this._pendingLogin = {
+      id: stored.id,
+      opts,
+      label: info.label,
+      savedAt: stored.savedAt,
+      mode: res.status === 'portal' ? 'portal' : res.status === 'logged_out' ? 'logged_out' : 'check_error',
+      checking: false,
+      feedback: res.status === 'error' ? errText(res.error) : '',
+    };
+    this._renderLoginNotice();
+    return undefined;
+  }
+
+  async checkPendingLogin({ silent = false } = {}) {
+    const p = this._pendingLogin;
+    if (!p || p.mode === 'invalid' || p.checking) return undefined;
+    if (silent && !this.overlay.hidden) return undefined;
+    if (p.id) {
+      const stored = readPendingHandoff(this.settings, this.now());
+      if (!stored || stored.id !== p.id) {
+        this._hideLoginNotice();
+        return undefined;
+      }
+    }
+    const prevMode = p.mode;
+    p.checking = true;
+    const gen = ++this._loginGen;
+    if (!silent) {
+      p.feedback = '';
+      this._renderLoginNotice();
+    }
+    const res = await this._checkLogin();
+    if (gen !== this._loginGen || this._pendingLogin !== p) return undefined;
+    p.checking = false;
+    if (p.id) {
+      const stored = readPendingHandoff(this.settings, this.now());
+      if (!stored || stored.id !== p.id) {
+        this._hideLoginNotice();
+        return undefined;
+      }
+    }
+    if (res.status === 'logged_in') {
+      if (p.id) clearPendingHandoff(this.settings, p.id);
+      this._hideLoginNotice();
+      this.overlay.hidden = false;
+      return p.opts ? this._openIncoming(p.opts) : this.showInput();
+    }
+    if (res.status === 'portal') {
+      p.mode = 'portal';
+      p.feedback = '';
+      if (!silent || prevMode !== 'portal') this._renderLoginNotice();
+      return undefined;
+    }
+    if (res.status === 'logged_out') {
+      p.mode = 'logged_out';
+      if (!silent) {
+        p.feedback = '尚未检测到 115 登录，请先扫码或登录账号后再试';
+        this._renderLoginNotice();
+      } else if (prevMode !== 'logged_out') {
+        p.feedback = '';
+        this._renderLoginNotice();
+      }
+      return undefined;
+    }
+    p.mode = 'check_error';
+    if (!silent || prevMode !== 'check_error') {
+      p.feedback = errText(res.error);
+      this._renderLoginNotice();
+    }
+    return undefined;
   }
 
   /**
@@ -246,12 +631,16 @@ class App {
    * @param {boolean} [opts.fromHash] 链接来自页面地址 #dc115=…（任何网页都能构造）：连接 Relay 前先让用户确认
    * @param {'settings'} [opts.view]
    */
-  open(opts = {}) {
-    this.overlay.hidden = false;
-    if (opts.view === 'settings') return this.showSettings();
+  async open(opts = {}) {
+    if (opts.view === 'settings') {
+      const standalone = this.overlay.hidden;
+      this.overlay.hidden = false;
+      return this.showSettings({ standalone });
+    }
     const job = this.s.job;
     if (opts.text !== undefined || opts.group !== undefined) {
       if (job && job.state === 'running') {
+        this.overlay.hidden = false;
         this.showProgress();
         this.flash('当前导入任务还在进行，请等它结束（或取消）后再打开新的分享链接');
         return undefined;
@@ -259,6 +648,7 @@ class App {
       const left = job ? job.unfinishedCount() : 0;
       if (left) {
         const s = this.s;
+        this.overlay.hidden = false;
         return this.showConfirm('打开新的分享链接', [
           `当前导入任务还有 ${left} 项没有完成（等待、失败、${job.statusLabel('share_offline')}或登录失效）。`,
           '打开新的分享链接会放弃这个任务（已经导入到 115 的文件不受影响）。是否继续？',
@@ -266,14 +656,44 @@ class App {
           cancel: '保留当前任务',
           ok: '放弃并打开新链接',
           onCancel: () => this.showProgress(),
-          onOk: () => (this.s === s ? this._openIncoming(opts) : undefined),
+          onOk: () => {
+            if (this.s !== s) return undefined;
+            this._reset();
+            this.updateFab();
+            this.setView('input', 'dc115 秒传导入', [h('div', { class: 'note' }, '正在检查 115 登录状态…')], []);
+            return this._openIncomingChecked(opts);
+          },
         });
       }
-      return this._openIncoming(opts);
+      return this._openIncomingChecked(opts);
     }
-    if (this.s.job) return this.showProgress();
-    if (this.view === 'settings' || this.view === 'confirm') return this.showInput();
-    return this.render();
+    if (this.s.job) {
+      this.overlay.hidden = false;
+      return this.showProgress();
+    }
+    if (this.view === 'select' || this.view === 'picker' || this.view === 'password' || (this.view === 'group' && this.s.group)) {
+      this.overlay.hidden = false;
+      return this.render();
+    }
+    if (this._pendingLogin) {
+      if (this._pendingLogin.mode === 'invalid') {
+        this.dismissLoginNotice();
+      } else {
+        return this.checkPendingLogin({ silent: false });
+      }
+    }
+    const stored = readPendingHandoff(this.settings, this.now());
+    if (stored) return this._resumeStoredHandoff(stored);
+    const gen = ++this._loginGen;
+    const res = await this._checkLogin();
+    if (gen !== this._loginGen) return undefined;
+    if (res.status !== 'logged_in') {
+      this._holdForLogin(null, res);
+      return undefined;
+    }
+    this._hideLoginNotice();
+    this.overlay.hidden = false;
+    return this.showInput();
   }
 
   _openIncoming(opts) {
@@ -410,18 +830,26 @@ class App {
   }
 
   close() {
+    this._stopCidWatch();
     this.overlay.hidden = true;
+    if (this.view === 'settings') this.view = this._settingsBack || 'input';
+    if (this.view === 'confirm' && this.s.group && !this.s.job) this._reset();
   }
 
   render() {
     const views = {
       input: () => this.showInput(), password: () => this.showPassword(), select: () => this.showSelect(),
+      picker: () => this.showFolderPicker(this.s.pickerCid),
       progress: () => this.showProgress(), settings: () => this.showSettings(), group: () => this.showGroupStatus(),
     };
     return (views[this.view] || views.input)();
   }
 
   setView(view, title, body, foot) {
+    if (view !== 'select') {
+      this._selectControls = null;
+      this._stopCidWatch();
+    }
     this.view = view;
     this.titleEl.textContent = title;
     this.bodyEl.replaceChildren(...body.filter(Boolean));
@@ -567,6 +995,7 @@ class App {
       for (const [path, node] of s.tree.dirs) if (path && (expandAll || node.parent === s.tree.root)) s.expanded.add(path);
     }
     if (s.targetCid === null) s.targetCid = String(this.getCurrentCid() || '0');
+    this._lastPageCid = String(this.getCurrentCid() || '0');
     const m = s.manifest;
     const g = s.group;
     const totalSize = m.items.reduce((acc, it) => acc + it.size, 0);
@@ -596,6 +1025,11 @@ class App {
     const cidInput = h('input', { class: 'text', type: 'text', inputmode: 'numeric', title: '目标目录 cid（0 = 根目录）' });
     cidInput.value = s.targetCid;
     const pathEl = h('span', { class: 'path' });
+    const followEl = h('span', { class: 'hint' });
+    const updateFollowHint = () => {
+      followEl.textContent = s.followPageCid ? '随网页目录同步' : '已手动选定';
+    };
+    updateFollowHint();
     const refreshPath = async () => {
       const cid = cidInput.value.trim();
       if (!/^\d+$/.test(cid)) {
@@ -617,18 +1051,32 @@ class App {
         if (cidInput.value.trim() === cid) pathEl.textContent = `（无法读取：${errText(e)}）`;
       }
     };
-    cidInput.addEventListener('change', refreshPath);
+    cidInput.addEventListener('input', () => {
+      s.followPageCid = false;
+      updateFollowHint();
+    });
+    cidInput.addEventListener('change', () => {
+      s.followPageCid = false;
+      updateFollowHint();
+      refreshPath();
+    });
     refreshPath();
 
     this.setView('select', '选择要导入的文件', [
       info, ...warns, this.treeEl,
       h('div', { class: 'target' },
-        h('span', {}, '保存到 cid'), cidInput,
+        h('span', {}, '保存到'),
+        pathEl,
+        btn('选择目录', () => this.showFolderPicker(cidInput.value.trim())),
         btn('当前目录', () => {
-          cidInput.value = String(this.getCurrentCid() || '0');
+          const cur = String(this.getCurrentCid() || '0');
+          s.followPageCid = true;
+          this._lastPageCid = cur;
+          cidInput.value = cur;
+          updateFollowHint();
           refreshPath();
-        }),
-        pathEl),
+        })),
+      h('div', { class: 'target-sub' }, h('span', {}, 'cid'), cidInput, followEl),
     ], [
       btn('全选', () => this.toggleAll(true)),
       btn('全不选', () => this.toggleAll(false)),
@@ -640,7 +1088,118 @@ class App {
       }),
       btn('开始导入', () => this.startJob(cidInput.value.trim()), 'primary'),
     ]);
+    this._selectControls = { cidInput, refreshPath, updateFollowHint };
+    this._startCidWatch();
     this.updateSelSummary();
+  }
+
+  _startCidWatch() {
+    this._stopCidWatch();
+    if (typeof window === 'undefined' || !(this.cidPollMs > 0)) return;
+    this._cidTimer = setInterval(() => this.syncPageCid(), this.cidPollMs);
+    if (this._cidTimer && typeof this._cidTimer.unref === 'function') this._cidTimer.unref();
+  }
+
+  _stopCidWatch() {
+    if (this._cidTimer) {
+      clearInterval(this._cidTimer);
+      this._cidTimer = null;
+    }
+  }
+
+  syncPageCid() {
+    if (this.view !== 'select' || this.overlay.hidden || !this._selectControls) return;
+    const pageCid = String(this.getCurrentCid() || '0');
+    if (pageCid === this._lastPageCid) return;
+    this._lastPageCid = pageCid;
+    if (!this.s.followPageCid) return;
+    const { cidInput, refreshPath } = this._selectControls;
+    cidInput.value = pageCid;
+    refreshPath();
+  }
+
+  showFolderPicker(cid) {
+    const target = /^\d+$/.test(String(cid ?? '')) ? String(cid) : (this.s.targetCid || '0');
+    return this.loadFolderPicker(target);
+  }
+
+  async loadFolderPicker(cid) {
+    const target = /^\d+$/.test(String(cid ?? '')) ? String(cid) : '0';
+    const stale = this._begin();
+    const s = this.s;
+    s.pickerCid = target;
+    s.pickerDirs = null;
+    s.pickerLoading = true;
+    s.pickerError = '';
+    this._renderPicker();
+    try {
+      const res = await this.api.listSubdirs(target);
+      if (stale() || this.view !== 'picker') return undefined;
+      s.pickerCid = res.cid;
+      s.pickerPath = res.path;
+      s.pickerDirs = [...res.dirs].sort((a, b) => DIR_COLLATOR.compare(a.name, b.name));
+      s.pickerLoading = false;
+      return this._renderPicker();
+    } catch (e) {
+      if (stale() || this.view !== 'picker') return undefined;
+      s.pickerLoading = false;
+      s.pickerError = errText(e);
+      return this._renderPicker();
+    }
+  }
+
+  _renderPicker() {
+    const s = this.s;
+    const crumbs = [h('button', {
+      class: `crumb ${s.pickerCid === '0' ? 'current' : ''}`.trim(),
+      type: 'button',
+      onclick: () => this.loadFolderPicker('0'),
+    }, '根目录')];
+    const pathChain = s.pickerCid === '0' ? [] : (s.pickerPath || []);
+    for (const seg of pathChain) {
+      crumbs.push(h('span', {}, '/'));
+      crumbs.push(h('button', {
+        class: `crumb ${seg.cid === s.pickerCid ? 'current' : ''}`.trim(),
+        type: 'button',
+        onclick: () => this.loadFolderPicker(seg.cid),
+      }, seg.name));
+    }
+    let listChildren;
+    if (s.pickerLoading) {
+      listChildren = [h('div', { class: 'note', style: 'padding:12px' }, '正在读取目录…')];
+    } else if (s.pickerError) {
+      listChildren = [h('div', { class: 'error', style: 'padding:8px 12px' }, s.pickerError)];
+    } else if (!s.pickerDirs || !s.pickerDirs.length) {
+      listChildren = [h('div', { class: 'note', style: 'padding:12px' }, '该目录下没有子文件夹')];
+    } else {
+      listChildren = s.pickerDirs.map((d) => h('button', {
+        class: 'picker-row',
+        type: 'button',
+        onclick: () => this.loadFolderPicker(d.cid),
+      }, d.name));
+    }
+    const saveBtn = btn('保存到此目录', () => {
+      s.targetCid = s.pickerCid;
+      s.verifiedCid = s.pickerCid;
+      s.followPageCid = false;
+      this._gen++;
+      this.showSelect();
+    }, 'primary');
+    if (s.pickerLoading || s.pickerError) saveBtn.disabled = true;
+    const foot = [
+      btn('返回', () => {
+        this._gen++;
+        this.showSelect();
+      }),
+      btn('网页当前目录', () => this.loadFolderPicker(String(this.getCurrentCid() || '0'))),
+      s.pickerError ? btn('重试', () => this.loadFolderPicker(s.pickerCid)) : null,
+      h('span', { class: 'spacer' }),
+      saveBtn,
+    ];
+    this.setView('picker', '选择保存目录', [
+      h('div', { class: 'crumbs' }, ...crumbs),
+      h('div', { class: 'picker-list' }, ...listChildren),
+    ], foot);
   }
 
   toggleAll(on) {
@@ -863,6 +1422,8 @@ class App {
       this.fab.textContent = `秒传中 ${c.total - c.pending - c.running}/${c.total}`;
     } else if (job && job.state === 'paused') {
       this.fab.textContent = '秒传已暂停';
+    } else if (this._pendingLogin && this._pendingLogin.opts) {
+      this.fab.textContent = '待登录后导入';
     } else {
       this.fab.textContent = '秒传导入';
     }
@@ -870,8 +1431,14 @@ class App {
 
   // ── 设置 ───────────────────────────────────────────────────────────────
 
-  showSettings() {
-    const back = this.view === 'settings' ? 'input' : this.view;
+  showSettings({ standalone = false } = {}) {
+    const back = this.view === 'settings' ? (this._settingsBack || 'input') : this.view;
+    this._settingsBack = back;
+    const leave = () => {
+      this.view = back;
+      if (standalone && this._pendingLogin) this.close();
+      else this.render();
+    };
     const relay = h('input', { class: 'text', type: 'text', placeholder: '留空 = 不使用默认 Relay' });
     relay.value = this.settings.get('relayUrl', '') || '';
     const interval = h('input', { class: 'text', type: 'number', min: '0', step: '100' });
@@ -894,19 +1461,18 @@ class App {
       }
       this.settings.set('relayUrl', base);
       this.settings.set('intervalMs', Math.round(ms));
-      this.view = back;
-      this.render();
+      leave();
     };
     this.setView('settings', '设置', [
       h('label', { class: 'field' }, h('span', {}, '默认 Relay 地址（dc115:// 链接没有 ?r= 时使用）'), relay),
       h('label', { class: 'field' }, h('span', {}, '文件间隔（毫秒，默认 500）'), interval),
       errorEl,
       h('div', { class: 'note' }, '设置保存在油猴脚本存储里（GM_setValue），不会上传。'),
-    ], [btn('返回', () => {
-      this.view = back;
-      this.render();
-    }), btn('保存', save, 'primary')]);
+    ], [btn('返回', leave), btn('保存', save, 'primary')]);
   }
 }
 
-module.exports = { App, linkErrorText, h };
+module.exports = {
+  App, linkErrorText, h,
+  PENDING_HANDOFF_KEY, PENDING_HANDOFF_TTL_MS, readPendingHandoff, writePendingHandoff, clearPendingHandoff,
+};

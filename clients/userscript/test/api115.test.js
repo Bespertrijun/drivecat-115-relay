@@ -186,3 +186,38 @@ test('folderPath returns the chain without root', async () => {
   assert.deepEqual(await api.folderPath('0'), []);
   await assert.rejects(api.folderPath('10'), /不存在/);
 });
+
+test('listSubdirs returns dirs only, breadcrumb path, record_open_time=0, and stops early when files appear', async () => {
+  const fake = new Fake115();
+  fake.missingCidListsRoot = true;
+  const movies = fake.addDir('0', 'Movies');
+  const sub = fake.addDir(movies, '4K');
+  fake.addFile(movies, 'a.mkv', 'a'.repeat(40), 100);
+  const api = new Api115({ request: router(fake).request });
+  const res = await api.listSubdirs(movies);
+  assert.deepEqual(res, {
+    cid: movies,
+    path: [{ cid: movies, name: 'Movies' }],
+    dirs: [{ cid: sub, name: '4K' }],
+  });
+  const reqUrl = new URL(fake.calls.at(-1).req.url);
+  assert.equal(reqUrl.searchParams.get('record_open_time'), '0');
+  assert.equal(reqUrl.searchParams.get('fc_mix'), '0');
+  await assert.rejects(api.listSubdirs('999'), /不存在/);
+
+  // 多页混合时：第 0 页已经出现文件后提前停止翻页，不再请求第 1 页
+  const calls = [];
+  const mixed = new Api115({
+    request: async (req) => {
+      calls.push(req.url);
+      const data = [
+        { cid: '20', pid: '1', n: 'DirA' },
+        ...Array.from({ length: 999 }, (_, i) => ({ fid: String(100 + i), cid: '1', n: `f${i}.mkv`, s: '1', sha: 'b'.repeat(40) })),
+      ];
+      return { status: 200, body: JSON.stringify({ state: true, cid: '1', count: 1500, offset: 0, data, path: [{ cid: 0 }, { cid: '1', name: 'One' }] }) };
+    },
+  });
+  const r2 = await mixed.listSubdirs('1');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(r2, { cid: '1', path: [{ cid: '1', name: 'One' }], dirs: [{ cid: '20', name: 'DirA' }] });
+});

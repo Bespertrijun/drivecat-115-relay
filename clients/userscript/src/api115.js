@@ -234,12 +234,7 @@ class Api115 {
     }
   }
 
-  async _listPage(cid, offset, limit, order, asc) {
-    const params = [
-      ['aid', '1'], ['cid', String(cid)], ['o', order], ['asc', asc],
-      ['offset', String(offset)], ['show_dir', '1'], ['limit', String(limit)],
-      ['snap', '0'], ['record_open_time', '1'], ['format', 'json'], ['fc_mix', '0'],
-    ];
+  async _queryList(cid, params, { checkOffset = false, offset = 0, missingMsg = null } = {}) {
     const data = await this._json({ url: `${API_FILE_LIST}?${urlencode(params)}` });
     if (!Object.keys(data).length) {
       throw new Api115Error(`115 列举 cid=${cid} 响应无法解析`, { kind: 'list' });
@@ -250,14 +245,27 @@ class Api115 {
     // 目录不存在（已删除 / cid 打错）时 115 可能直接返回根目录的列表：回显的 cid 不符必须报错，
     // 否则会把根目录当成目标目录（沿用根目录里的同名文件夹、把文件误判为已存在）
     if (data.cid !== undefined && data.cid !== null && !sameCid(data.cid, cid)) {
-      throw new Api115Error(`115 列举 cid=${cid} 返回的是另一个目录（cid=${data.cid}），目标目录可能不存在或已被删除`, { kind: 'list' });
+      throw new Api115Error(
+        missingMsg ? missingMsg(data.cid) : `115 列举 cid=${cid} 返回的是另一个目录（cid=${data.cid}），目标目录可能不存在或已被删除`,
+        { kind: 'list' },
+      );
     }
-    if (data.offset !== undefined && data.offset !== null) {
+    if (checkOffset && data.offset !== undefined && data.offset !== null) {
       const echoed = Number(data.offset);
       if (!Number.isInteger(echoed) || echoed !== offset) {
         throw new Api115Error(`115 列举 cid=${cid} offset 回显不符：请求 ${offset}，回显 ${data.offset}`, { kind: 'list' });
       }
     }
+    return data;
+  }
+
+  async _listPage(cid, offset, limit, order, asc) {
+    const params = [
+      ['aid', '1'], ['cid', String(cid)], ['o', order], ['asc', asc],
+      ['offset', String(offset)], ['show_dir', '1'], ['limit', String(limit)],
+      ['snap', '0'], ['record_open_time', '1'], ['format', 'json'], ['fc_mix', '0'],
+    ];
+    const data = await this._queryList(cid, params, { checkOffset: true, offset });
     const raw = Array.isArray(data.data) ? data.data : [];
     return { entries: raw.map(toEntry), count: parseInt(data.count || 0, 10) || 0 };
   }
@@ -274,6 +282,43 @@ class Api115 {
       if (count > 0 && offset >= count) return all;
     }
     throw new Api115Error(`115 列举 cid=${cid} 超过 ${LIST_MAX_PAGES} 页上限`, { kind: 'list' });
+  }
+
+  /** 列举目录下的子目录及完整面包屑路径（界面选目录用）：{ cid, path: [{cid, name}], dirs: [{cid, name}] }。 */
+  async listSubdirs(cid) {
+    const target = String(cid ?? '0');
+    const dirs = [];
+    let path = [];
+    let offset = 0;
+    for (let page = 0; page < 10; page++) {
+      const params = [
+        ['aid', '1'], ['cid', target], ['o', 'user_ptime'], ['asc', '0'],
+        ['offset', String(offset)], ['show_dir', '1'], ['limit', String(LIST_PAGE_LIMIT)],
+        ['snap', '0'], ['record_open_time', '0'], ['format', 'json'], ['fc_mix', '0'],
+      ];
+      const data = await this._queryList(target, params, {
+        checkOffset: true,
+        offset,
+        missingMsg: () => `目录 ${target} 不存在`,
+      });
+      if (page === 0) {
+        path = target === '0' ? [] : (Array.isArray(data.path) ? data.path : [])
+          .filter((p) => String(p.cid) !== '0')
+          .map((p) => ({ cid: String(p.cid), name: String(p.name || p.cid) }));
+      }
+      const raw = Array.isArray(data.data) ? data.data : [];
+      let sawFile = false;
+      for (const item of raw) {
+        const entry = toEntry(item);
+        if (entry.isDir) dirs.push({ cid: entry.id, name: entry.name });
+        else sawFile = true;
+      }
+      const count = parseInt(data.count || 0, 10) || 0;
+      if (raw.length < LIST_PAGE_LIMIT || sawFile) break;
+      offset += raw.length;
+      if (count > 0 && offset >= count) break;
+    }
+    return { cid: target, path, dirs };
   }
 
   /**
@@ -298,13 +343,7 @@ class Api115 {
   async folderPath(cid) {
     if (String(cid) === '0') return [];
     const params = [['aid', '1'], ['cid', String(cid)], ['offset', '0'], ['limit', '1'], ['show_dir', '1'], ['format', 'json']];
-    const data = await this._json({ url: `${API_FILE_LIST}?${urlencode(params)}` });
-    if (!Object.keys(data).length || (Object.prototype.hasOwnProperty.call(data, 'state') && !data.state)) {
-      throw new Api115Error(`无法读取目录 ${cid}：${data.error || '响应无法解析'}`, { kind: 'list' });
-    }
-    if (data.cid !== undefined && data.cid !== null && !sameCid(data.cid, cid)) {
-      throw new Api115Error(`目录 ${cid} 不存在`, { kind: 'list' });
-    }
+    const data = await this._queryList(cid, params, { missingMsg: () => `目录 ${cid} 不存在` });
     return (Array.isArray(data.path) ? data.path : [])
       .filter((p) => String(p.cid) !== '0')
       .map((p) => ({ cid: String(p.cid), name: String(p.name || p.cid) }));

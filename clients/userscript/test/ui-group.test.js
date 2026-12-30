@@ -46,9 +46,10 @@ async function until(pred, ms = 3000) {
   }
 }
 
-function setup({ post = {}, store = {} } = {}) {
+function setup({ post = {}, store = {}, loggedIn = true, now = () => Date.now(), isPortalPage = () => false, enterPortal = null } = {}) {
   globalThis.document = createDocument();
   const fake = new Fake115();
+  fake.loggedIn = loggedIn;
   const relay = new FakeGroupRelay({
     base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => Date.now(),
     post: { seq: 12, online_seeders: 2, ...sealPost(), ...post },
@@ -72,13 +73,23 @@ function setup({ post = {}, store = {} } = {}) {
   const settings = { intervalMs: 0, ...store };
   const app = new App({
     request,
-    settings: { get: (k, d) => (k in settings ? settings[k] : d), set: (k, v) => { settings[k] = v; } },
+    settings: {
+      get: (k, d) => (k in settings ? settings[k] : d),
+      set: (k, v) => {
+        if (v === null || v === undefined) delete settings[k];
+        else settings[k] = v;
+      },
+    },
     getCurrentCid: () => '0',
     api: new Api115({ request, eccFactory: IDENTITY_ECC }),
+    now,
+    isPortalPage,
+    enterPortal,
+    cidPollMs: 0,
   });
   app.mount();
   const payload = encodeHandoff({ relay: BASE, groupId: GID, postId: PID, token: TOKEN, encKey: ENC_KEY, macKey: MAC_KEY });
-  return { app, fake, relay, log, settings, payload, hold };
+  return { app, fake, relay, log, settings, payload, hold, request };
 }
 
 test.after(async () => {
@@ -96,7 +107,8 @@ test('hand-off: relay host is confirmed first, then the post is decrypted, selec
   assert.equal(t.app.view, 'confirm');
   assert.equal(t.app.overlay.hidden, false);
   assert.match(t.app.bodyEl.textContent, /来自群组网页的单帖秒存，将连接 Relay：relay\.test，是否继续？/);
-  assert.equal(t.log.length, 0); // 确认之前不发任何请求
+  assert.equal(t.relay.calls.length, 0); // 确认之前不向 Relay 发任何请求
+  assert.deepEqual(t.log.map((r) => r.url), ['https://proapi.115.com/app/uploadinfo']);
   assert.doesNotMatch(t.app.bodyEl.textContent, new RegExp(TOKEN.slice(0, 12)));
 
   button(t.app.footEl, '继续').click();
@@ -111,7 +123,7 @@ test('hand-off: relay host is confirmed first, then the post is decrypted, selec
   assert.match(body.textContent, /保种者在线（2）/);
   assert.ok(findAll(body, (n) => n.className === 'name' && n.textContent === `${EVIL}.mkv`).length === 1);
   assert.deepEqual(t.settings.groupRevisions, { [`${BASE}|${GID}/${PID}`]: REV });
-  assert.deepEqual(t.log.map((r) => [r.method, r.url]), [['GET', `${BASE}/v1/groups/${GID}/posts/${PID}`]]);
+  assert.deepEqual(t.relay.calls.map((r) => [r.req.method, r.req.url]), [['GET', `${BASE}/v1/groups/${GID}/posts/${PID}`]]);
 
   button(t.app.footEl, '开始导入').click();
   assert.equal(t.app.view, 'progress');
@@ -135,10 +147,10 @@ test('cancel at the confirmation sends nothing and drops the hand-off secrets', 
   // 关掉对话框再打开：确认被放弃，同样丢弃
   await t.app.open({ group: t.payload, fromHash: true });
   t.app.close();
-  t.app.open();
+  await t.app.open();
   assert.equal(t.app.view, 'input');
   assert.equal(t.app.s.group, null);
-  assert.equal(t.log.length, 0);
+  assert.equal(t.relay.calls.length, 0);
 });
 
 test('an invalid hand-off payload is refused without any request', async () => {
@@ -150,7 +162,7 @@ test('an invalid hand-off payload is refused without any request', async () => {
     assert.match(t.app.bodyEl.textContent, /群组交接链接无效或不完整/);
     assert.equal(t.app.s.group, null);
   }
-  assert.equal(t.log.length, 0);
+  assert.equal(t.relay.calls.length, 0);
 });
 
 test('a post the relay tampered with (author / revision) fails to decrypt; retry after it is fixed', async () => {
@@ -269,7 +281,7 @@ test('a hand-off does not silently drop an unfinished job; a stale load cannot o
   assert.equal(t.app.view, 'progress');
   await t.app.open({ group: t.payload, fromHash: true });
   button(t.app.footEl, '放弃并打开新链接').click();
-  assert.equal(t.app.view, 'confirm');
+  await until(() => t.app.view === 'confirm' && /群组帖子秒存/.test(t.app.titleEl.textContent));
   assert.equal(t.app.s.job, null);
 
   // 加载中换成了普通链接：迟到的帖子不会写进新状态
@@ -285,4 +297,98 @@ test('a hand-off does not silently drop an unfinished job; a stale load cannot o
   assert.equal(t.app.s.group, null);
   assert.equal(t.app.s.manifest.items[0].path, 'legacy/b.mkv');
   await new Promise((r) => setTimeout(r, 40));
+});
+
+test('logged-out #dc115g= handoff stays non-blocking without leaking secrets, resumes after login reload, and clears on cancel', async () => {
+  const clock = 1_700_000_000_000;
+  const t = setup({ loggedIn: false, now: () => clock });
+  await t.app.open({ group: t.payload, fromHash: true });
+  assert.equal(t.app.overlay.hidden, true);
+  assert.equal(t.app.noticeEl.hidden, false);
+  assert.equal(t.relay.calls.length, 0);
+  assert.match(t.app.noticeEl.textContent, /来自 relay\.test 的群组帖子/);
+  assert.doesNotMatch(t.app.noticeEl.textContent, new RegExp(TOKEN.slice(0, 12)));
+  assert.doesNotMatch(t.app.noticeEl.textContent, new RegExp(Buffer.from(ENC_KEY).toString('base64url').slice(0, 12)));
+  assert.doesNotMatch(t.app.noticeEl.textContent, new RegExp(Buffer.from(MAC_KEY).toString('base64url').slice(0, 12)));
+  assert.equal(t.settings.pendingHandoff.kind, 'group');
+  assert.equal(t.settings.pendingHandoff.value, t.payload);
+
+  // 取消会清除暂存并丢弃内存中的交接状态
+  button(t.app.noticeFootEl, '取消').click();
+  assert.equal(t.app.noticeEl.hidden, true);
+  assert.equal(t.settings.pendingHandoff, undefined);
+  assert.equal(t.app.s.group, null);
+
+  // 重新收到群组交接并登录后刷新：自动恢复到 Relay 确认弹窗并完成导入
+  await t.app.open({ group: t.payload, fromHash: true });
+  assert.ok(t.settings.pendingHandoff);
+  t.fake.loggedIn = true;
+  const settingsApi = {
+    get: (k, d) => (k in t.settings ? t.settings[k] : d),
+    set: (k, v) => {
+      if (v === null || v === undefined) delete t.settings[k];
+      else t.settings[k] = v;
+    },
+  };
+  const reloaded = new App({
+    request: t.request,
+    settings: settingsApi,
+    getCurrentCid: () => '0',
+    api: new Api115({ request: t.request, eccFactory: IDENTITY_ECC }),
+    now: () => clock + 5000,
+  });
+  reloaded.mount();
+  await reloaded.resumePendingHandoff();
+  assert.equal(reloaded.overlay.hidden, false);
+  assert.equal(reloaded.view, 'confirm');
+  assert.match(reloaded.bodyEl.textContent, /来自群组网页的单帖秒存，将连接 Relay：relay\.test/);
+  assert.equal(t.settings.pendingHandoff, undefined);
+  assert.equal(t.relay.calls.length, 0);
+
+  button(reloaded.footEl, '继续').click();
+  await until(() => reloaded.view === 'select');
+  button(reloaded.footEl, '开始导入').click();
+  await until(() => reloaded.s.job && reloaded.s.job.state === 'done');
+  assert.equal(reloaded.s.job.files[0].status, 'success');
+  await new Promise((r) => setTimeout(r, 40));
+});
+
+test('logged-in portal page holds #dc115g= handoff without leaking secrets and resumes after entering wangpan', async () => {
+  const clock = 1_700_000_000_000;
+  let portal = true;
+  const t = setup({ loggedIn: true, now: () => clock, isPortalPage: () => portal });
+  await t.app.open({ group: t.payload, fromHash: true });
+  assert.equal(t.app.overlay.hidden, true);
+  assert.equal(t.app.noticeEl.hidden, false);
+  assert.match(t.app.noticeEl.textContent, /请先进入 115 网盘页面/);
+  assert.match(t.app.noticeEl.textContent, /来自 relay\.test 的群组帖子/);
+  assert.doesNotMatch(t.app.noticeEl.textContent, new RegExp(TOKEN.slice(0, 12)));
+  assert.doesNotMatch(t.app.noticeEl.textContent, new RegExp(Buffer.from(ENC_KEY).toString('base64url').slice(0, 12)));
+  assert.doesNotMatch(t.app.noticeEl.textContent, new RegExp(Buffer.from(MAC_KEY).toString('base64url').slice(0, 12)));
+  assert.equal(t.settings.pendingHandoff.kind, 'group');
+  assert.equal(t.relay.calls.length, 0);
+
+  portal = false;
+  const settingsApi = {
+    get: (k, d) => (k in t.settings ? t.settings[k] : d),
+    set: (k, v) => {
+      if (v === null || v === undefined) delete t.settings[k];
+      else t.settings[k] = v;
+    },
+  };
+  const reloaded = new App({
+    request: t.request,
+    settings: settingsApi,
+    getCurrentCid: () => '0',
+    api: new Api115({ request: t.request, eccFactory: IDENTITY_ECC }),
+    now: () => clock + 3000,
+    isPortalPage: () => false,
+    cidPollMs: 0,
+  });
+  reloaded.mount();
+  await reloaded.resumePendingHandoff();
+  assert.equal(reloaded.overlay.hidden, false);
+  assert.equal(reloaded.view, 'confirm');
+  assert.match(reloaded.bodyEl.textContent, /来自群组网页的单帖秒存，将连接 Relay：relay\.test/);
+  assert.equal(t.settings.pendingHandoff, undefined);
 });

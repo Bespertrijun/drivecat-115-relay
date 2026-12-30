@@ -4,7 +4,7 @@
 // @run-at document-start：#dc115=… 里带着分享密钥、#dc115g=… 里带着帖子密钥与交接令牌，要在 115 自己的脚本
 // 读到 location.href 之前取出并从地址栏抹掉；界面等 DOMContentLoaded 之后再挂。
 
-/* global GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_registerMenuCommand, GM */
+/* global GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_deleteValue, GM_registerMenuCommand, GM */
 
 function gmXhr() {
   if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest;
@@ -45,7 +45,9 @@ function gmSettings() {
   return {
     get: (key, def) => (hasGM ? GM_getValue(key, def) : def),
     set: (key, value) => {
-      if (hasGM) GM_setValue(key, value);
+      if (!hasGM) return;
+      if ((value === null || value === undefined) && typeof GM_deleteValue === 'function') GM_deleteValue(key);
+      else GM_setValue(key, value);
     },
   };
 }
@@ -70,6 +72,46 @@ function getCurrentCid(doc = document, loc = location) {
     // 跨域或尚未加载
   }
   return cidFromUrl(loc.href) || '0';
+}
+
+/** 当前是否在 115 官网 / 登录 / 「进入115生活」入口页，而非网盘文件界面。 */
+function isPortalPage(doc = document, loc = location) {
+  try {
+    if (doc && typeof doc.querySelector === 'function') {
+      if (doc.querySelector('iframe[name="wangpan"], iframe#wangpan')) return false;
+      if (doc.querySelector('#js-login_box')) return true;
+    }
+  } catch (e) {
+    // 忽略选择器异常
+  }
+  try {
+    const u = loc && loc.href ? new URL(loc.href) : null;
+    const pathname = u ? u.pathname : (loc && loc.pathname) || '';
+    if (pathname !== '/' && pathname !== '') return false;
+    const params = u ? u.searchParams : new URLSearchParams((loc && loc.search) || '');
+    const cid = params.get('cid');
+    const mode = params.get('mode');
+    return !(cid && /^\d+$/.test(cid)) && !mode;
+  } catch (e) {
+    return false;
+  }
+}
+
+function portalEntryUrl(doc = document) {
+  try {
+    const link = doc && typeof doc.querySelector === 'function'
+      ? doc.querySelector('#js-login_box a[href*="mode=wangpan"]')
+      : null;
+    const href = link && (link.href || (typeof link.getAttribute === 'function' && link.getAttribute('href')));
+    if (href && typeof href === 'string') {
+      if (href.startsWith('//')) return `https:${href}`;
+      if (href.startsWith('/')) return `https://115.com${href}`;
+      if (/^https?:\/\//i.test(href)) return href;
+    }
+  } catch (e) {
+    // 忽略
+  }
+  return 'https://115.com/storage/allfiles?cid=0&mode=wangpan';
 }
 
 /**
@@ -144,19 +186,35 @@ function boot() {
     if (app) deliver(got);
     else pending = got;
   });
+  // 切回标签页 / 窗口时静默复核登录状态（跨标签页登录或已在别处处理时同步状态）
+  const recheck = () => {
+    if (!app || document.visibilityState === 'hidden') return;
+    app.checkPendingLogin({ silent: true });
+  };
+  window.addEventListener('focus', recheck);
+  if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', recheck);
+  window.addEventListener('popstate', () => app && app.syncPageCid());
   // 任务进行中离开 / 刷新页面先确认
   window.addEventListener('beforeunload', (ev) => (app ? app.onBeforeUnload(ev) : undefined));
 
-  // 2. DOM 就绪后挂界面，再打开先前记下的链接 / 交接
+  // 2. DOM 就绪后挂界面，再打开先前记下的链接 / 交接（或继续登录前暂存的交接）
   const start = () => {
     if (app) return;
     const { App } = require('./ui');
-    app = new App({ request: gmRequest, settings: gmSettings(), getCurrentCid: () => getCurrentCid() });
+    app = new App({
+      request: gmRequest,
+      settings: gmSettings(),
+      getCurrentCid: () => getCurrentCid(),
+      isPortalPage: () => isPortalPage(),
+      enterPortal: () => { location.href = portalEntryUrl(); },
+    });
     app.mount();
     if (pending !== null) {
       const got = pending;
       pending = null;
       deliver(got);
+    } else {
+      app.resumePendingHandoff();
     }
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
@@ -168,4 +226,6 @@ function boot() {
   }
 }
 
-module.exports = { boot, gmRequest, cidFromUrl, getCurrentCid, takeDc115FromHash, takeHashHandoffs };
+module.exports = {
+  boot, gmRequest, cidFromUrl, getCurrentCid, isPortalPage, portalEntryUrl, takeDc115FromHash, takeHashHandoffs,
+};
