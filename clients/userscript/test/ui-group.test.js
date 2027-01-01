@@ -527,3 +527,153 @@ test('logged-in portal page holds #dc115g= handoff without leaking secrets and r
   assert.match(reloaded.bodyEl.textContent, /来自群组网页的单帖秒存，将连接 Relay：relay\.test/);
   assert.equal(t.settings.pendingHandoff, undefined);
 });
+
+test('Scheme B: picker browsing keeps group handoff refresh alive, avoids duplicate in-flight refresh, hands off to ImportJob, and respects permanent stop', async () => {
+  globalThis.document = createDocument();
+  let clockMs = 1_750_000_000_000;
+  const T0 = Math.floor(clockMs / 1000);
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, due: clockMs + Math.max(0, ms), fn });
+    return id;
+  };
+  const fakeClearTimeout = (id) => { timers.delete(id); };
+  const advanceTo = async (targetMs) => {
+    for (;;) {
+      let earliest = null;
+      for (const entry of timers.values()) {
+        if (entry.due <= targetMs && (!earliest || entry.due < earliest.due)) earliest = entry;
+      }
+      if (!earliest) {
+        clockMs = Math.max(clockMs, targetMs);
+        break;
+      }
+      timers.delete(earliest.id);
+      clockMs = earliest.due;
+      await earliest.fn();
+    }
+  };
+
+  const fake = new Fake115();
+  const dirA = fake.addDir('0', 'PickerTarget');
+  const relay = new FakeGroupRelay({
+    base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs,
+    post: {
+      seq: 12, online_seeders: 2, ...sealPost(),
+      handoff_expire_at: T0 + 1800, handoff_max_expire_at: T0 + 86400,
+    },
+  });
+  relay.tokenExpireAt = T0 + 1800;
+  const rangeSha = sha1('scheme_b_picker');
+  fake.behave(items[1].sha1, { mode: 'challenge', range: [4096, 8191], expect: rangeSha });
+  relay.addSeeder('A', rangeSha);
+
+  let holdRefresh = null;
+  const origHandle = relay.handle.bind(relay);
+  relay.handle = async (req) => {
+    if (req.url.endsWith('/handoff-refresh') && holdRefresh) {
+      await holdRefresh.promise;
+    }
+    return origHandle(req);
+  };
+
+  const { request } = router(fake, relay);
+  const settings = { intervalMs: 0 };
+  const app = new App({
+    request,
+    settings: { get: (k, d) => (k in settings ? settings[k] : d), set: (k, v) => { settings[k] = v; } },
+    getCurrentCid: () => '0',
+    api: new Api115({ request, eccFactory: IDENTITY_ECC, now: () => clockMs }),
+    now: () => clockMs,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    sleep: async () => {},
+    cidPollMs: 0,
+  });
+  app.mount();
+  const payload = encodeHandoff({ relay: BASE, groupId: GID, postId: PID, token: TOKEN, encKey: ENC_KEY, macKey: MAC_KEY });
+
+  await app.open({ group: payload, fromHash: true });
+  button(app.footEl, '继续').click();
+  await until(() => app.view === 'select');
+
+  // 进入 picker 并停留超过原 25m 刷新点与 30m 过期点：_pickerGen 不打断保活，自动续期成功
+  button(app.bodyEl, '选择目录').click();
+  await until(() => app.view === 'picker' && !app.s.pickerLoading);
+  await advanceTo((T0 + 1500) * 1000);
+  assert.equal(relay.refreshes.length, 1);
+  const tokenAfterFirst = relay.refreshes[0].token;
+  assert.equal(app.s.group.handoffToken, tokenAfterFirst);
+
+  // 第二个刷新点卡在途：往返 picker 不触发重复续期，点「开始导入」后 ImportJob 复用并接管新令牌
+  let releaseRefresh;
+  holdRefresh = { promise: new Promise((r) => { releaseRefresh = r; }) };
+  const nextDue = [...timers.values()][0].due;
+  const inflightAdvance = advanceTo(nextDue);
+  await until(() => app.s.group.selectRefreshInFlight !== null);
+  // 从 picker 选定目录返回 select：不能发出第二个并发续期
+  findAll(app.bodyEl, (n) => n.className === 'picker-row')[0].click();
+  await until(() => !app.s.pickerLoading);
+  button(app.footEl, '保存到此目录').click();
+  assert.equal(app.view, 'select');
+  assert.equal(timers.size, 0); // 有在途续期时不重复安排定时器
+
+  // 在途期间启动 ImportJob：放行续期后，最新令牌同步进 ImportJob 并成功完成导入
+  button(app.footEl, '开始导入').click();
+  assert.equal(app.view, 'progress');
+  assert.equal(app.s.job._refreshPromise, app.s.group.selectRefreshInFlight);
+  holdRefresh = null;
+  releaseRefresh();
+  await inflightAdvance;
+  await until(() => app.s.job.state === 'done');
+  assert.equal(relay.refreshes.length, 2);
+  assert.equal(app.s.job.counts().success, 2);
+  assert.ok(fake.findPath('PickerTarget/S01/E01.mkv'));
+  assert.ok(fake.findPath(`PickerTarget/S01/${EVIL}.mkv`));
+  assert.equal(dirA, app.s.targetCid);
+  app._reset();
+
+  // 404 不支持续期后置为停止，从 picker 返回 select 不复活定时器
+  timers.clear();
+  const T404 = Math.floor(clockMs / 1000);
+  let notFoundCalls = 0;
+  const relay404 = new FakeGroupRelay({
+    base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs,
+    post: { seq: 12, online_seeders: 2, ...sealPost(), handoff_expire_at: T404 + 1800, handoff_max_expire_at: T404 + 86400 },
+  });
+  const orig404 = relay404.handle.bind(relay404);
+  relay404.handle = async (req) => {
+    if (req.url.endsWith('/handoff-refresh')) {
+      notFoundCalls++;
+      return { status: 404, body: JSON.stringify({ error: 'not_found' }) };
+    }
+    return orig404(req);
+  };
+  const r404 = router(fake, relay404);
+  const app404 = new App({
+    request: r404.request,
+    settings: { get: (k, d) => (k in settings ? settings[k] : d), set: (k, v) => { settings[k] = v; } },
+    getCurrentCid: () => '0',
+    api: new Api115({ request: r404.request, eccFactory: IDENTITY_ECC, now: () => clockMs }),
+    now: () => clockMs,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    cidPollMs: 0,
+  });
+  app404.mount();
+  await app404.open({ group: payload, fromHash: true });
+  button(app404.footEl, '继续').click();
+  await until(() => app404.view === 'select');
+  await advanceTo((T404 + 1500) * 1000);
+  assert.equal(notFoundCalls, 1);
+  assert.equal(app404.s.group.selectRefreshStopped, true);
+  assert.equal(timers.size, 0);
+  button(app404.bodyEl, '选择目录').click();
+  await until(() => app404.view === 'picker' && !app404.s.pickerLoading);
+  button(app404.footEl, '返回').click();
+  assert.equal(app404.view, 'select');
+  assert.equal(timers.size, 0); // 不得复活已停止的续期定时器
+  app404._reset();
+});

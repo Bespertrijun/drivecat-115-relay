@@ -66,6 +66,8 @@ function gated(request) {
 async function setup({
   pwd = '', relayInLink = true, store = {}, manifest: customManifest = null, cid = '0', loggedIn = true,
   now = () => Date.now(), isPortalPage = () => false, enterPortal = null, cidPollMs = 0,
+  setTimeout: setTimer, clearTimeout: clearTimer, setInterval: setInt, clearInterval: clearInt,
+  settingsApi = null,
 } = {}) {
   globalThis.document = createDocument();
   const keys = await deriveKeys(RAW_K, pwd);
@@ -83,7 +85,7 @@ async function setup({
   let curCid = cid;
   const app = new App({
     request,
-    settings: {
+    settings: settingsApi || {
       get: (k, d) => (k in settings ? settings[k] : d),
       set: (k, v) => {
         if (v === null || v === undefined) delete settings[k];
@@ -93,6 +95,10 @@ async function setup({
     getCurrentCid: () => curCid,
     api: new Api115({ request, eccFactory: IDENTITY_ECC }),
     now,
+    setTimeout: setTimer,
+    clearTimeout: clearTimer,
+    setInterval: setInt,
+    clearInterval: clearInt,
     isPortalPage,
     enterPortal,
     cidPollMs,
@@ -101,7 +107,7 @@ async function setup({
   const link = relayInLink ? `${BASE}/s/${SHARE_ID}#k=${KEY}` : `dc115://${SHARE_ID}#${KEY}`;
   return {
     app, fake, relay, keys, settings, link, root: app.host, log, hold: gate.hold, request,
-    setCid: (next) => { curCid = String(next); },
+    setCid: (next) => { curCid = next === null ? null : String(next); },
   };
 }
 
@@ -786,4 +792,262 @@ test('built-in folder picker browses subfolders, handles errors/retry, jumps to 
   button(tErr.app.footEl, '网页当前目录').click();
   await until(() => /该目录下没有子文件夹/.test(tErr.app.bodyEl.textContent));
   assert.equal(button(tErr.app.footEl, '保存到此目录').disabled, false);
+});
+
+test('P0-1: in-flight login check never clobbers a newly started ImportJob and is not preempted by FAB or focus', async () => {
+  // 1. 新链接等待 uploadinfo 期间，用户在旧勾选页点「开始导入」：迟到的登录检查不得覆盖运行中的任务
+  const t = await setup();
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'select');
+  const loginGate = t.hold((req) => req.url.includes('uploadinfo'));
+  const incoming = t.app.open({ text: LEGACY, auto: true, fromHash: true });
+  await until(() => loginGate.hit);
+  // 放慢 initupload 让任务停在 running
+  const uploadGate = t.hold((req) => req.url.includes('initupload.php'));
+  button(t.app.footEl, '开始导入').click();
+  assert.equal(t.app.view, 'progress');
+  const runningJob = t.app.s.job;
+  assert.equal(runningJob.state, 'running');
+  // 此时新链接的 uploadinfo 返回：必须保留运行中的任务，且 beforeunload 依然生效
+  loginGate.release();
+  await incoming;
+  assert.equal(t.app.s.job, runningJob);
+  assert.equal(t.app.view, 'progress');
+  assert.equal(t.app.isBusy(), true);
+  assert.match(t.app.bodyEl.textContent, /新收到的链接未打开/);
+  uploadGate.release();
+  await until(() => runningJob.state === 'done');
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 2. 新链接等待 uploadinfo 期间，用户点无参 FAB 或切回窗口触发 checkPendingLogin：不得作废在途交接
+  const t2 = await setup({ loggedIn: true });
+  const gate2 = t2.hold((req) => req.url.includes('uploadinfo'));
+  const pIncoming = t2.app.open({ text: t2.link, auto: true, fromHash: true });
+  await until(() => gate2.hit);
+  const pFab = t2.app.open();
+  await t2.app.checkPendingLogin({ silent: true });
+  gate2.release();
+  await Promise.all([pIncoming, pFab]);
+  assert.equal(t2.app.overlay.hidden, false);
+  assert.equal(t2.app.view, 'confirm');
+  assert.match(t2.app.bodyEl.textContent, /relay\.test/);
+});
+
+test('P0-2 & P0-3 & P0-4: picker return resyncs page cid, startJob aborts on target change, unreadable cid keeps target, and interval lifecycle is clean', async () => {
+  const intervals = new Map();
+  let nextInt = 1;
+  const fakeSetInterval = (fn, ms) => { const id = nextInt++; intervals.set(id, { fn, ms }); return id; };
+  const fakeClearInterval = (id) => { intervals.delete(id); };
+
+  const t = await setup({ cid: '0', cidPollMs: 600, setInterval: fakeSetInterval, clearInterval: fakeClearInterval });
+  const dA = t.fake.addDir('0', 'DirA');
+  const dB = t.fake.addDir('0', 'DirB');
+  t.setCid(dA);
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.s.targetCid, dA);
+  assert.equal(intervals.size, 1);
+
+  // P0-2：进入 picker 后轮询停止；期间网页从 A 切到 B；点「返回」立刻同步目标到 B
+  button(t.app.bodyEl, '选择目录').click();
+  await until(() => t.app.view === 'picker' && !t.app.s.pickerLoading);
+  assert.equal(intervals.size, 0);
+  t.setCid(dB);
+  button(t.app.footEl, '返回').click();
+  assert.equal(t.app.view, 'select');
+  assert.equal(t.app.s.targetCid, dB);
+  assert.equal(intervals.size, 1);
+  await until(() => /根目录\/DirB/.test(t.app.bodyEl.textContent));
+
+  // P0-4：网页暂时读不到 cid（null）时，轮询保留 dB 不覆盖为根目录 0；页面隐藏停轮询、可见恢复
+  t.setCid(null);
+  for (const { fn } of [...intervals.values()]) fn();
+  assert.equal(t.app.s.targetCid, dB);
+  assert.match(t.app.bodyEl.textContent, /暂未识别网页目录/);
+  t.app.onPageHidden();
+  assert.equal(intervals.size, 0);
+  t.setCid(dA);
+  t.app.onPageVisible();
+  assert.equal(intervals.size, 1);
+  assert.equal(t.app.s.targetCid, dA);
+
+  // 手动编辑 cid 后停止主动轮询；点「当前目录」重新开启
+  const cidInput = () => findAll(t.app.bodyEl, (n) => n.tagName === 'INPUT' && n.attrs.inputmode === 'numeric')[0];
+  cidInput().value = dB;
+  cidInput().dispatch('input');
+  assert.equal(intervals.size, 0);
+  button(t.app.bodyEl, '当前目录').click();
+  assert.equal(intervals.size, 1);
+
+  // P0-3：startJob(dB) 异步校验 folderPath(dB) 期间，用户改选 dA：dB 校验返回后绝不向 dB 启动导入
+  t.app.s.verifiedCid = null;
+  cidInput().value = dB;
+  const verifyGate = t.hold((req) => req.url.includes(`cid=${dB}`) && req.url.includes('limit=1'));
+  const startP = t.app.startJob(dB);
+  await until(() => verifyGate.hit);
+  assert.equal(t.app.s.starting, true);
+  assert.equal(intervals.size, 0);
+  cidInput().value = dA;
+  cidInput().dispatch('input');
+  verifyGate.release();
+  await startP;
+  assert.equal(t.app.s.job, null);
+  assert.equal(t.app.view, 'select');
+  t.app.close();
+  assert.equal(intervals.size, 0);
+});
+
+test('P1-1 & P1-2 & P1-3 & P2: pendingHandoff safety, check_error in-memory, expiry timer, DOM cleanup, settings & picker edge cases', async () => {
+  const { PENDING_HANDOFF_TTL_MS, PENDING_HANDOFF_MAX_CHARS } = require('../src/ui');
+
+  // 1. check_error 不写 GM 存储；_forceOpenPending 在已过期或被他标签消费后拒绝打开
+  let clock = 1_700_000_000_000;
+  const timers = new Map();
+  let tid = 1;
+  const fakeSetTimeout = (fn, ms) => { const id = tid++; timers.set(id, { id, due: clock + Math.max(0, ms), fn }); return id; };
+  const fakeClearTimeout = (id) => { timers.delete(id); };
+  const t1 = await setup({ loggedIn: false, now: () => clock, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout });
+  t1.app.api.login = async () => { throw new (require('../src/api115').Api115Error)('net down', { kind: 'network' }); };
+  await t1.app.open({ text: `${t1.link}\nextra trailing noise`, auto: true, fromHash: true });
+  assert.equal(t1.settings.pendingHandoff, undefined); // check_error 不落盘
+  assert.equal(t1.app.noticeEl.hidden, false);
+  assert.equal(t1.app._pendingLogin.opts.text, t1.link); // 短链只保留首行
+  // 超过 TTL 后点击「仍要打开」被拒绝且收起提示
+  clock += PENDING_HANDOFF_TTL_MS + 1000;
+  button(t1.app.noticeFootEl, '仍要打开').click();
+  assert.equal(t1.app.overlay.hidden, true);
+  assert.equal(t1.app.noticeEl.hidden, true);
+
+  // 2. 页面存活期到期定时器自动清理 GM 记录并收起 notice；GM 写入失败不谎称已暂存
+  clock = 1_700_000_000_000;
+  timers.clear();
+  const t2 = await setup({ loggedIn: false, now: () => clock, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout });
+  await t2.app.open({ text: t2.link, auto: true, fromHash: true });
+  assert.ok(t2.settings.pendingHandoff);
+  assert.equal(timers.size, 1);
+  // 触发到期定时器
+  const [entry] = [...timers.values()];
+  clock = entry.due;
+  entry.fn();
+  assert.equal(t2.settings.pendingHandoff, undefined);
+  assert.equal(t2.app.noticeEl.hidden, true);
+
+  // GM 写入失败降级提示
+  const tFail = await setup({
+    loggedIn: false,
+    settingsApi: { get: () => undefined, set: () => false },
+  });
+  await tFail.app.open({ text: tFail.link, auto: true, fromHash: true });
+  assert.equal(tFail.app.noticeEl.hidden, false);
+  assert.match(tFail.app.noticeEl.textContent, /无法将.*写入油猴存储|写入失败/);
+
+  // 超大旧格式输入不落盘，保留内存提示
+  const bigLines = Array.from({ length: 1200 }, (_, i) => `115://folder/very_long_filename_${String(i).padStart(4, '0')}.mkv|100|${'a'.repeat(40)}`).join('\n');
+  assert.ok(bigLines.length > PENDING_HANDOFF_MAX_CHARS);
+  const tBig = await setup({ loggedIn: false });
+  await tBig.app.open({ text: bigLines, auto: true, fromHash: true });
+  assert.equal(tBig.settings.pendingHandoff, undefined);
+  assert.match(tBig.app.noticeEl.textContent, /超过暂存上限/);
+
+  // 3. _openIncomingChecked 成功后不误删另一标签写入的 pendingHandoff
+  const tCross = await setup({ loggedIn: true });
+  const otherGate = tCross.hold((req) => req.url.includes('uploadinfo'));
+  const pCross = tCross.app.open({ text: tCross.link, auto: true, fromHash: true });
+  await until(() => otherGate.hit);
+  tCross.settings.pendingHandoff = { v: 1, id: 'tab_b_id', kind: 'link', value: tCross.link, savedAt: Date.now() };
+  otherGate.release();
+  await pCross;
+  assert.equal(tCross.settings.pendingHandoff.id, 'tab_b_id');
+
+  // 4. _holdForLogin 彻底清空隐藏 overlay 里的 bodyEl/footEl 旧 DOM
+  const tGc = await setup({ loggedIn: true });
+  await tGc.app.open({ text: tGc.link, auto: true });
+  assert.ok(tGc.app.bodyEl.children.length > 0);
+  tGc.fake.loggedIn = false;
+  await tGc.app.open({ text: LEGACY, auto: true, fromHash: true });
+  assert.equal(tGc.app.overlay.hidden, true);
+  assert.equal(tGc.app.bodyEl.children.length, 0);
+  assert.equal(tGc.app.footEl.children.length, 0);
+
+  // 5. 未登录且无 _pendingLogin 时打开独立设置并返回：直接关窗，不弹出 input 视图；confirm 页隐藏设置按钮
+  const tSet = await setup({ loggedIn: false });
+  tSet.app.open({ view: 'settings' });
+  assert.equal(tSet.app.overlay.hidden, false);
+  assert.equal(tSet.app.view, 'settings');
+  tSet.app.showSettings(); // 重复点设置不破坏 standalone 标记
+  button(tSet.app.footEl, '返回').click();
+  assert.equal(tSet.app.overlay.hidden, true);
+
+  const tConf = await setup({ relayInLink: false, store: { relayUrl: 'https://relay.test' } });
+  await tConf.app.open({ text: tConf.link, auto: true, fromHash: true });
+  assert.equal(tConf.app.view, 'confirm');
+  assert.equal(tConf.app.settingsBtn.hidden, true);
+  // 确认期间另一标签篡改默认 Relay：点击「继续」仍只连接已确认的 relay.test
+  tConf.settings.relayUrl = 'https://hijacked.example';
+  button(tConf.app.footEl, '继续').click();
+  await until(() => tConf.app.view === 'select');
+  assert.equal(tConf.app.s.relay.base, 'https://relay.test');
+
+  // 6. done 任务遇无效链接后点 FAB 不产生双浮层；picker 报错清旧面包屑且展示 truncated 提示
+  const tDual = await setup({ loggedIn: true });
+  await tDual.app.open({ text: LEGACY, auto: true });
+  button(tDual.app.footEl, '开始导入').click();
+  await until(() => tDual.app.s.job && tDual.app.s.job.state === 'done');
+  tDual.fake.loggedIn = false;
+  await tDual.app.open({ text: `${BASE}/s/${SHARE_ID}`, auto: true, fromHash: true });
+  assert.equal(tDual.app.noticeEl.hidden, false);
+  await tDual.app.open();
+  assert.equal(tDual.app.overlay.hidden, false);
+  assert.equal(tDual.app.noticeEl.hidden, true);
+
+  const tPick = await setup({ cid: '0' });
+  tPick.fake.missingCidListsRoot = true;
+  const dA = tPick.fake.addDir('0', 'OldDir');
+  await tPick.app.open({ text: tPick.link, auto: true });
+  button(tPick.app.bodyEl, '选择目录').click();
+  await until(() => tPick.app.view === 'picker' && !tPick.app.s.pickerLoading);
+  findAll(tPick.app.bodyEl, (n) => n.className === 'picker-row')[0].click();
+  await until(() => findAll(tPick.app.bodyEl, (n) => n.className.split(' ').includes('crumb')).some((c) => c.textContent === 'OldDir'));
+  // 切到不存在的目录：不残留 OldDir 面包屑
+  tPick.setCid('999');
+  button(tPick.app.footEl, '网页当前目录').click();
+  await until(() => /目录 999 不存在/.test(tPick.app.bodyEl.textContent));
+  assert.doesNotMatch(tPick.app.bodyEl.textContent, /OldDir/);
+
+  // listSubdirs 返回 truncated: true 时展示截断提示
+  tPick.app.api.listSubdirs = async () => ({ cid: dA, path: [{ cid: dA, name: 'OldDir' }], dirs: [], truncated: true, unsafeCidCount: 1 });
+  await tPick.app.loadFolderPicker(dA);
+  assert.match(tPick.app.bodyEl.textContent, /超过 10000 个/);
+  assert.match(tPick.app.bodyEl.textContent, /精度异常/);
+});
+
+test('large manifest (5,005 files) preserves selection and virtualizes DOM across folder picker round-trip', async () => {
+  const bigItems = Array.from({ length: 5005 }, (_, i) => ({
+    id: String(i + 1),
+    path: `Dir${String(i % 10).padStart(2, '0')}/f_${i}.mkv`,
+    size: 100,
+    sha1: sha1(`big-pick-${i}`),
+    preid: '',
+  }));
+  const t = await setup({ manifest: { v: 1, title: '超大清单选目录', created_at: 1, items: bigItems, empty_dirs: [] } });
+  const dst = t.fake.addDir('0', 'Target5k');
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'select');
+  // 取消勾选第一个目录
+  const firstCb = findAll(t.app.treeEl, (n) => n.tagName === 'INPUT')[0];
+  firstCb.checked = false;
+  firstCb.dispatch('change');
+  const expectedSummary = t.app.summaryEl.textContent;
+  assert.doesNotMatch(expectedSummary, /已选 5005 个文件/);
+
+  // 往返目录选择器选中 Target5k
+  button(t.app.bodyEl, '选择目录').click();
+  await until(() => t.app.view === 'picker' && !t.app.s.pickerLoading);
+  findAll(t.app.bodyEl, (n) => n.className === 'picker-row')[0].click();
+  await until(() => !t.app.s.pickerLoading && t.app.s.pickerCid === dst);
+  button(t.app.footEl, '保存到此目录').click();
+  assert.equal(t.app.view, 'select');
+  assert.equal(t.app.s.targetCid, dst);
+  assert.equal(t.app.summaryEl.textContent, expectedSummary);
+  const rows = findAll(t.app.treeEl, (n) => n.className === 'row');
+  assert.ok(rows.length > 0 && rows.length < 100, `rows=${rows.length}`);
 });

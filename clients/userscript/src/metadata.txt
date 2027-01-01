@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         dc115 秒传导入（115 网页版）
 // @namespace    dc115-rapid
-// @version      0.3.0
+// @version      0.3.1
 // @description  在 115 网页上接收 dc115-v1 分享链接与 dc115 群组网页交接的单帖秒存，用自己的 115 账号秒传到当前目录（无需安装 DriveCat）
 // @author       Bespertrijun
 // @license      Apache-2.0

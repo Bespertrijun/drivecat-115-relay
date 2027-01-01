@@ -43,11 +43,23 @@ function gmRequest({ method = 'GET', url, headers = {}, body, responseType = 'te
 function gmSettings() {
   const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
   return {
-    get: (key, def) => (hasGM ? GM_getValue(key, def) : def),
+    get: (key, def) => {
+      if (!hasGM) return def;
+      try {
+        return GM_getValue(key, def);
+      } catch (e) {
+        return def;
+      }
+    },
     set: (key, value) => {
-      if (!hasGM) return;
-      if ((value === null || value === undefined) && typeof GM_deleteValue === 'function') GM_deleteValue(key);
-      else GM_setValue(key, value);
+      if (!hasGM) return false;
+      try {
+        if ((value === null || value === undefined) && typeof GM_deleteValue === 'function') GM_deleteValue(key);
+        else GM_setValue(key, value);
+        return true;
+      } catch (e) {
+        return false;
+      }
     },
   };
 }
@@ -61,17 +73,33 @@ function cidFromUrl(href) {
   }
 }
 
-/** 当前打开的 115 目录：优先读文件列表 iframe（wangpan）的地址，其次顶层地址，默认根目录 0。 */
-function getCurrentCid(doc = document, loc = location) {
+/** 读取当前 115 页面的显式目录 cid；无法可靠识别（iframe 跳转中/跨域/无 cid 参数）时返回 null。 */
+function detectCurrentCid(doc = document, loc = location) {
   try {
-    const frame = doc.querySelector('iframe[name="wangpan"], iframe#wangpan');
-    const href = frame && frame.contentWindow && frame.contentWindow.location.href;
-    const cid = href && cidFromUrl(href);
-    if (cid) return cid;
+    const frame = doc && typeof doc.querySelector === 'function'
+      ? doc.querySelector('iframe[name="wangpan"], iframe#wangpan')
+      : null;
+    if (frame) {
+      const href = frame.contentWindow && frame.contentWindow.location && frame.contentWindow.location.href;
+      const cid = href && cidFromUrl(href);
+      if (cid) return cid;
+    }
   } catch (e) {
     // 跨域或尚未加载
   }
-  return cidFromUrl(loc.href) || '0';
+  return cidFromUrl(loc && loc.href) || null;
+}
+
+/** 当前打开的 115 目录：优先读文件列表 iframe（wangpan）的地址，其次顶层地址，默认根目录 0。 */
+function getCurrentCid(doc = document, loc = location) {
+  return detectCurrentCid(doc, loc) || '0';
+}
+
+function isHiddenElement(el) {
+  if (!el) return true;
+  if (el.hidden) return true;
+  if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return true;
+  return false;
 }
 
 /** 当前是否在 115 官网 / 登录 / 「进入115生活」入口页，而非网盘文件界面。 */
@@ -79,7 +107,8 @@ function isPortalPage(doc = document, loc = location) {
   try {
     if (doc && typeof doc.querySelector === 'function') {
       if (doc.querySelector('iframe[name="wangpan"], iframe#wangpan')) return false;
-      if (doc.querySelector('#js-login_box')) return true;
+      const loginBox = doc.querySelector('#js-login_box');
+      if (loginBox && !isHiddenElement(loginBox)) return true;
     }
   } catch (e) {
     // 忽略选择器异常
@@ -87,15 +116,18 @@ function isPortalPage(doc = document, loc = location) {
   try {
     const u = loc && loc.href ? new URL(loc.href) : null;
     const pathname = u ? u.pathname : (loc && loc.pathname) || '';
+    if (pathname.startsWith('/storage/')) return false;
     if (pathname !== '/' && pathname !== '') return false;
     const params = u ? u.searchParams : new URLSearchParams((loc && loc.search) || '');
     const cid = params.get('cid');
     const mode = params.get('mode');
-    return !(cid && /^\d+$/.test(cid)) && !mode;
+    return !(cid && /^\d+$/.test(cid)) && mode !== 'wangpan';
   } catch (e) {
     return false;
   }
 }
+
+const DEFAULT_PORTAL_ENTRY_URL = 'https://115.com/storage/allfiles?cid=0&mode=wangpan';
 
 function portalEntryUrl(doc = document) {
   try {
@@ -104,14 +136,25 @@ function portalEntryUrl(doc = document) {
       : null;
     const href = link && (link.href || (typeof link.getAttribute === 'function' && link.getAttribute('href')));
     if (href && typeof href === 'string') {
-      if (href.startsWith('//')) return `https:${href}`;
-      if (href.startsWith('/')) return `https://115.com${href}`;
-      if (/^https?:\/\//i.test(href)) return href;
+      const trimmed = href.trim();
+      const raw = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+      const u = new URL(raw, 'https://115.com');
+      if ((u.protocol === 'https:' || u.protocol === 'http:')
+          && u.hostname === '115.com'
+          && !u.port
+          && !u.username
+          && !u.password
+          && u.searchParams.get('mode') === 'wangpan'
+          && (u.pathname === '/' || u.pathname.startsWith('/storage/'))) {
+        u.protocol = 'https:';
+        u.hash = '';
+        return u.toString();
+      }
     }
   } catch (e) {
     // 忽略
   }
-  return 'https://115.com/storage/allfiles?cid=0&mode=wangpan';
+  return DEFAULT_PORTAL_ENTRY_URL;
 }
 
 /**
@@ -186,14 +229,23 @@ function boot() {
     if (app) deliver(got);
     else pending = got;
   });
-  // 切回标签页 / 窗口时静默复核登录状态（跨标签页登录或已在别处处理时同步状态）
-  const recheck = () => {
+  // 切回标签页 / 窗口时静默复核登录状态并按可见性启停目录跟随轮询
+  const onFocus = () => {
     if (!app || document.visibilityState === 'hidden') return;
     app.checkPendingLogin({ silent: true });
   };
-  window.addEventListener('focus', recheck);
-  if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', recheck);
+  const onVisibility = () => {
+    if (!app) return;
+    if (document.visibilityState === 'hidden') {
+      app.onPageHidden();
+      return;
+    }
+    app.onPageVisible();
+  };
+  window.addEventListener('focus', onFocus);
+  if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('popstate', () => app && app.syncPageCid());
+  window.addEventListener('resize', () => app && app.onViewportResize());
   // 任务进行中离开 / 刷新页面先确认
   window.addEventListener('beforeunload', (ev) => (app ? app.onBeforeUnload(ev) : undefined));
 
@@ -204,7 +256,7 @@ function boot() {
     app = new App({
       request: gmRequest,
       settings: gmSettings(),
-      getCurrentCid: () => getCurrentCid(),
+      getCurrentCid: () => detectCurrentCid(),
       isPortalPage: () => isPortalPage(),
       enterPortal: () => { location.href = portalEntryUrl(); },
     });
@@ -227,5 +279,6 @@ function boot() {
 }
 
 module.exports = {
-  boot, gmRequest, cidFromUrl, getCurrentCid, isPortalPage, portalEntryUrl, takeDc115FromHash, takeHashHandoffs,
+  boot, gmRequest, cidFromUrl, detectCurrentCid, getCurrentCid, isPortalPage, portalEntryUrl,
+  takeDc115FromHash, takeHashHandoffs,
 };

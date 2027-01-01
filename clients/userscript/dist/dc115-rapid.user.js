@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         dc115 秒传导入（115 网页版）
 // @namespace    dc115-rapid
-// @version      0.3.0
+// @version      0.3.1
 // @description  在 115 网页上接收 dc115-v1 分享链接与 dc115 群组网页交接的单帖秒存，用自己的 115 账号秒传到当前目录（无需安装 DriveCat）
 // @author       Bespertrijun
 // @license      Apache-2.0
@@ -277,6 +277,18 @@ function errorCode(result) {
   return null;
 }
 
+/** 将服务端返回的 cid 规范为无损数字字符串；不安全的大整数（超过 MAX_SAFE_INTEGER）或非数字返回 null。 */
+function safeCidStr(raw) {
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    return /^\d+$/.test(s) ? s : null;
+  }
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : null;
+  }
+  return null;
+}
+
 /** 列表条目 → 文件信息：没有 fid 的是目录（cid 是它自己的 id），文件的 cid 是父目录。 */
 function toEntry(f) {
   const isDir = !Object.prototype.hasOwnProperty.call(f, 'fid');
@@ -342,20 +354,29 @@ class Api115 {
   }
 
   /** 校验登录态；凭证确定失效时抛 AuthExpiredError，响应无法解析时抛 Api115Error。 */
-  async login() {
+  async login({ updateCache = true } = {}) {
     const data = await this._json({ url: API_UPLOAD_INFO });
     if (!Object.keys(data).length) {
       throw new Api115Error('115 登录检查失败：uploadinfo 响应为空或无法解析', { kind: 'parse' });
     }
     const uid = data.user_id;
     if (uid && !['', 'None', '0'].includes(String(uid))) {
-      this.userId = String(uid);
-      this.userkey = data.userkey ? String(data.userkey) : null;
+      if (updateCache) {
+        this.userId = String(uid);
+        this.userkey = data.userkey ? String(data.userkey) : null;
+      }
       return true;
     }
-    this.userId = null;
-    this.userkey = null;
+    if (updateCache) {
+      this.userId = null;
+      this.userkey = null;
+    }
     throw new AuthExpiredError('115 登录已失效，请在 115 网页重新登录后点“继续”');
+  }
+
+  /** 只读登录态探测：不改写 this.userId / this.userkey，避免预检查并发污染正在运行的 ImportJob。 */
+  async probeLogin() {
+    return this.login({ updateCache: false });
   }
 
   /** @param {{force?: boolean}} [opts] force：不用缓存的 user_id / userkey，重新读一次（每次任务开始时用，防止换了账号） */
@@ -477,13 +498,24 @@ class Api115 {
     throw new Api115Error(`115 列举 cid=${cid} 超过 ${LIST_MAX_PAGES} 页上限`, { kind: 'list' });
   }
 
-  /** 列举目录下的子目录及完整面包屑路径（界面选目录用）：{ cid, path: [{cid, name}], dirs: [{cid, name}] }。 */
-  async listSubdirs(cid) {
-    const target = String(cid ?? '0');
+  /**
+   * 列举目录下的子目录及完整面包屑路径（界面选目录用）：
+   * { cid, path: [{cid, name}], dirs: [{cid, name}], truncated, unsafeCidCount? }。
+   * 支持 isCancelled 回调在分页间提前中止，防御 19 位不安全数值 CID 与短页提前截断。
+   */
+  async listSubdirs(cid, { isCancelled } = {}) {
+    const target = safeCidStr(cid ?? '0');
+    if (target === null) {
+      throw new Api115Error(`无效的目录 cid：${cid}`, { kind: 'list' });
+    }
     const dirs = [];
     let path = [];
     let offset = 0;
-    for (let page = 0; page < 10; page++) {
+    let truncated = false;
+    let unsafeCidCount = 0;
+    const maxPages = 10;
+    for (let page = 0; page < maxPages; page++) {
+      if (isCancelled && isCancelled()) return { cid: target, path, dirs, truncated: false, cancelled: true };
       const params = [
         ['aid', '1'], ['cid', target], ['o', 'user_ptime'], ['asc', '0'],
         ['offset', String(offset)], ['show_dir', '1'], ['limit', String(LIST_PAGE_LIMIT)],
@@ -494,24 +526,52 @@ class Api115 {
         offset,
         missingMsg: () => `目录 ${target} 不存在`,
       });
-      if (page === 0) {
-        path = target === '0' ? [] : (Array.isArray(data.path) ? data.path : [])
-          .filter((p) => String(p.cid) !== '0')
-          .map((p) => ({ cid: String(p.cid), name: String(p.name || p.cid) }));
+      if (isCancelled && isCancelled()) return { cid: target, path, dirs, truncated: false, cancelled: true };
+      if (!Array.isArray(data.data)) {
+        throw new Api115Error(`115 列举 cid=${target} 响应缺少目录列表`, { kind: 'list' });
       }
-      const raw = Array.isArray(data.data) ? data.data : [];
+      if (page === 0) {
+        if (target === '0') {
+          path = [];
+        } else {
+          const rawPath = Array.isArray(data.path) ? data.path : [];
+          path = [];
+          for (const p of rawPath) {
+            const pcid = safeCidStr(p && p.cid);
+            if (!pcid || pcid === '0') continue;
+            path.push({ cid: pcid, name: String(p.name || pcid) });
+          }
+        }
+      }
+      const raw = data.data;
       let sawFile = false;
       for (const item of raw) {
-        const entry = toEntry(item);
-        if (entry.isDir) dirs.push({ cid: entry.id, name: entry.name });
-        else sawFile = true;
+        if (!item || typeof item !== 'object') continue;
+        const isDir = !Object.prototype.hasOwnProperty.call(item, 'fid');
+        if (isDir) {
+          const dcid = safeCidStr(item.cid);
+          if (dcid && dcid !== '0') {
+            dirs.push({ cid: dcid, name: typeof item.n === 'string' ? item.n : String(item.n ?? dcid) });
+          } else {
+            unsafeCidCount++;
+          }
+        } else {
+          sawFile = true;
+        }
       }
       const count = parseInt(data.count || 0, 10) || 0;
-      if (raw.length < LIST_PAGE_LIMIT || sawFile) break;
+      if (raw.length === 0 || sawFile) break;
       offset += raw.length;
-      if (count > 0 && offset >= count) break;
+      if (count > 0) {
+        if (offset >= count) break;
+      } else if (raw.length < LIST_PAGE_LIMIT) {
+        break;
+      }
+      if (page === maxPages - 1) truncated = true;
     }
-    return { cid: target, path, dirs };
+    const out = { cid: target, path, dirs, truncated };
+    if (unsafeCidCount > 0) out.unsafeCidCount = unsafeCidCount;
+    return out;
   }
 
   /**
@@ -544,7 +604,7 @@ class Api115 {
 }
 
 module.exports = {
-  Api115, AuthExpiredError, Api115Error, quotePlus, urlencode, toEntry, sameCid, MKDIR_EXISTS,
+  Api115, AuthExpiredError, Api115Error, quotePlus, urlencode, toEntry, sameCid, safeCidStr, MKDIR_EXISTS,
   APP_VERSION, BASE_HEADERS, API_UPLOAD_INFO, API_FILE_LIST, API_DIR_ADD, API_UPLOAD_INIT,
 };
 },
@@ -1561,11 +1621,23 @@ function gmRequest({ method = 'GET', url, headers = {}, body, responseType = 'te
 function gmSettings() {
   const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
   return {
-    get: (key, def) => (hasGM ? GM_getValue(key, def) : def),
+    get: (key, def) => {
+      if (!hasGM) return def;
+      try {
+        return GM_getValue(key, def);
+      } catch (e) {
+        return def;
+      }
+    },
     set: (key, value) => {
-      if (!hasGM) return;
-      if ((value === null || value === undefined) && typeof GM_deleteValue === 'function') GM_deleteValue(key);
-      else GM_setValue(key, value);
+      if (!hasGM) return false;
+      try {
+        if ((value === null || value === undefined) && typeof GM_deleteValue === 'function') GM_deleteValue(key);
+        else GM_setValue(key, value);
+        return true;
+      } catch (e) {
+        return false;
+      }
     },
   };
 }
@@ -1579,17 +1651,33 @@ function cidFromUrl(href) {
   }
 }
 
-/** 当前打开的 115 目录：优先读文件列表 iframe（wangpan）的地址，其次顶层地址，默认根目录 0。 */
-function getCurrentCid(doc = document, loc = location) {
+/** 读取当前 115 页面的显式目录 cid；无法可靠识别（iframe 跳转中/跨域/无 cid 参数）时返回 null。 */
+function detectCurrentCid(doc = document, loc = location) {
   try {
-    const frame = doc.querySelector('iframe[name="wangpan"], iframe#wangpan');
-    const href = frame && frame.contentWindow && frame.contentWindow.location.href;
-    const cid = href && cidFromUrl(href);
-    if (cid) return cid;
+    const frame = doc && typeof doc.querySelector === 'function'
+      ? doc.querySelector('iframe[name="wangpan"], iframe#wangpan')
+      : null;
+    if (frame) {
+      const href = frame.contentWindow && frame.contentWindow.location && frame.contentWindow.location.href;
+      const cid = href && cidFromUrl(href);
+      if (cid) return cid;
+    }
   } catch (e) {
     // 跨域或尚未加载
   }
-  return cidFromUrl(loc.href) || '0';
+  return cidFromUrl(loc && loc.href) || null;
+}
+
+/** 当前打开的 115 目录：优先读文件列表 iframe（wangpan）的地址，其次顶层地址，默认根目录 0。 */
+function getCurrentCid(doc = document, loc = location) {
+  return detectCurrentCid(doc, loc) || '0';
+}
+
+function isHiddenElement(el) {
+  if (!el) return true;
+  if (el.hidden) return true;
+  if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return true;
+  return false;
 }
 
 /** 当前是否在 115 官网 / 登录 / 「进入115生活」入口页，而非网盘文件界面。 */
@@ -1597,7 +1685,8 @@ function isPortalPage(doc = document, loc = location) {
   try {
     if (doc && typeof doc.querySelector === 'function') {
       if (doc.querySelector('iframe[name="wangpan"], iframe#wangpan')) return false;
-      if (doc.querySelector('#js-login_box')) return true;
+      const loginBox = doc.querySelector('#js-login_box');
+      if (loginBox && !isHiddenElement(loginBox)) return true;
     }
   } catch (e) {
     // 忽略选择器异常
@@ -1605,15 +1694,18 @@ function isPortalPage(doc = document, loc = location) {
   try {
     const u = loc && loc.href ? new URL(loc.href) : null;
     const pathname = u ? u.pathname : (loc && loc.pathname) || '';
+    if (pathname.startsWith('/storage/')) return false;
     if (pathname !== '/' && pathname !== '') return false;
     const params = u ? u.searchParams : new URLSearchParams((loc && loc.search) || '');
     const cid = params.get('cid');
     const mode = params.get('mode');
-    return !(cid && /^\d+$/.test(cid)) && !mode;
+    return !(cid && /^\d+$/.test(cid)) && mode !== 'wangpan';
   } catch (e) {
     return false;
   }
 }
+
+const DEFAULT_PORTAL_ENTRY_URL = 'https://115.com/storage/allfiles?cid=0&mode=wangpan';
 
 function portalEntryUrl(doc = document) {
   try {
@@ -1622,14 +1714,25 @@ function portalEntryUrl(doc = document) {
       : null;
     const href = link && (link.href || (typeof link.getAttribute === 'function' && link.getAttribute('href')));
     if (href && typeof href === 'string') {
-      if (href.startsWith('//')) return `https:${href}`;
-      if (href.startsWith('/')) return `https://115.com${href}`;
-      if (/^https?:\/\//i.test(href)) return href;
+      const trimmed = href.trim();
+      const raw = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+      const u = new URL(raw, 'https://115.com');
+      if ((u.protocol === 'https:' || u.protocol === 'http:')
+          && u.hostname === '115.com'
+          && !u.port
+          && !u.username
+          && !u.password
+          && u.searchParams.get('mode') === 'wangpan'
+          && (u.pathname === '/' || u.pathname.startsWith('/storage/'))) {
+        u.protocol = 'https:';
+        u.hash = '';
+        return u.toString();
+      }
     }
   } catch (e) {
     // 忽略
   }
-  return 'https://115.com/storage/allfiles?cid=0&mode=wangpan';
+  return DEFAULT_PORTAL_ENTRY_URL;
 }
 
 /**
@@ -1704,14 +1807,23 @@ function boot() {
     if (app) deliver(got);
     else pending = got;
   });
-  // 切回标签页 / 窗口时静默复核登录状态（跨标签页登录或已在别处处理时同步状态）
-  const recheck = () => {
+  // 切回标签页 / 窗口时静默复核登录状态并按可见性启停目录跟随轮询
+  const onFocus = () => {
     if (!app || document.visibilityState === 'hidden') return;
     app.checkPendingLogin({ silent: true });
   };
-  window.addEventListener('focus', recheck);
-  if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', recheck);
+  const onVisibility = () => {
+    if (!app) return;
+    if (document.visibilityState === 'hidden') {
+      app.onPageHidden();
+      return;
+    }
+    app.onPageVisible();
+  };
+  window.addEventListener('focus', onFocus);
+  if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('popstate', () => app && app.syncPageCid());
+  window.addEventListener('resize', () => app && app.onViewportResize());
   // 任务进行中离开 / 刷新页面先确认
   window.addEventListener('beforeunload', (ev) => (app ? app.onBeforeUnload(ev) : undefined));
 
@@ -1722,7 +1834,7 @@ function boot() {
     app = new App({
       request: gmRequest,
       settings: gmSettings(),
-      getCurrentCid: () => getCurrentCid(),
+      getCurrentCid: () => detectCurrentCid(),
       isPortalPage: () => isPortalPage(),
       enterPortal: () => { location.href = portalEntryUrl(); },
     });
@@ -1745,7 +1857,8 @@ function boot() {
 }
 
 module.exports = {
-  boot, gmRequest, cidFromUrl, getCurrentCid, isPortalPage, portalEntryUrl, takeDc115FromHash, takeHashHandoffs,
+  boot, gmRequest, cidFromUrl, detectCurrentCid, getCurrentCid, isPortalPage, portalEntryUrl,
+  takeDc115FromHash, takeHashHandoffs,
 };
 },
 "md5": function (module, exports, require) {
@@ -3236,7 +3349,7 @@ const CSS = `
   background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; display: flex; flex-direction: column;
   box-shadow: 0 8px 32px rgba(0,0,0,.22); }
 .head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid #eee;
-  cursor: move; user-select: none; }
+  cursor: move; user-select: none; touch-action: none; }
 .head button { cursor: pointer; }
 .title { flex: 1; font-weight: 600; font-size: 15px; }
 .icon { border: none; background: none; font: inherit; cursor: pointer; color: #666; padding: 2px 6px; }
@@ -3389,6 +3502,7 @@ function rememberRevision(settings, origin, groupId, postId, revision) {
 const PENDING_HANDOFF_KEY = 'pendingHandoff';
 const PENDING_HANDOFF_TTL_MS = 10 * 60 * 1000;
 const PENDING_FUTURE_SKEW_MS = 60 * 1000;
+const PENDING_HANDOFF_MAX_CHARS = 65536;
 const DIR_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 
 function randomId() {
@@ -3401,19 +3515,35 @@ function randomId() {
   return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`;
 }
 
+function safeSettingsGet(settings, key, def) {
+  try {
+    return settings.get(key, def);
+  } catch (e) {
+    return def;
+  }
+}
+
+function safeSettingsSet(settings, key, value) {
+  try {
+    return settings.set(key, value) !== false;
+  } catch (e) {
+    return false;
+  }
+}
+
 function readPendingHandoff(settings, nowMs = Date.now()) {
-  const raw = settings.get(PENDING_HANDOFF_KEY, null);
+  const raw = safeSettingsGet(settings, PENDING_HANDOFF_KEY, null);
   if (raw === null || raw === undefined) return null;
   const valid = raw && typeof raw === 'object' && !Array.isArray(raw)
     && raw.v === 1
     && typeof raw.id === 'string' && raw.id.length > 0 && raw.id.length <= 64
     && (raw.kind === 'link' || raw.kind === 'group')
-    && typeof raw.value === 'string' && raw.value.length > 0
+    && typeof raw.value === 'string' && raw.value.length > 0 && raw.value.length <= PENDING_HANDOFF_MAX_CHARS
     && Number.isSafeInteger(raw.savedAt) && raw.savedAt > 0
     && raw.savedAt <= nowMs + PENDING_FUTURE_SKEW_MS
     && nowMs - raw.savedAt <= PENDING_HANDOFF_TTL_MS;
   if (!valid) {
-    settings.set(PENDING_HANDOFF_KEY, null);
+    safeSettingsSet(settings, PENDING_HANDOFF_KEY, null);
     return null;
   }
   return { id: raw.id, kind: raw.kind, value: raw.value, savedAt: raw.savedAt };
@@ -3421,15 +3551,19 @@ function readPendingHandoff(settings, nowMs = Date.now()) {
 
 function writePendingHandoff(settings, kind, value, nowMs = Date.now()) {
   const rec = { v: 1, id: randomId(), kind, value, savedAt: Math.floor(nowMs) };
-  settings.set(PENDING_HANDOFF_KEY, rec);
-  return rec;
+  if (typeof value !== 'string' || !value.length || value.length > PENDING_HANDOFF_MAX_CHARS) {
+    return { ...rec, id: null, persisted: false, reason: 'oversize' };
+  }
+  const ok = safeSettingsSet(settings, PENDING_HANDOFF_KEY, rec);
+  if (!ok) return { ...rec, id: null, persisted: false, reason: 'storage_failed' };
+  return { ...rec, persisted: true };
 }
 
 function clearPendingHandoff(settings, expectedId = null) {
-  const cur = settings.get(PENDING_HANDOFF_KEY, null);
-  if (cur === null || cur === undefined) return;
-  if (expectedId !== null && (!cur || typeof cur !== 'object' || Array.isArray(cur) || cur.id !== expectedId)) return;
-  settings.set(PENDING_HANDOFF_KEY, null);
+  const cur = safeSettingsGet(settings, PENDING_HANDOFF_KEY, null);
+  if (cur === null || cur === undefined) return true;
+  if (expectedId !== null && (!cur || typeof cur !== 'object' || Array.isArray(cur) || cur.id !== expectedId)) return false;
+  return safeSettingsSet(settings, PENDING_HANDOFF_KEY, null);
 }
 
 class App {
@@ -3445,7 +3579,8 @@ class App {
    * @param {number} [deps.cidPollMs] 选文件界面轮询网页当前目录 cid 的间隔（默认 600ms，0 表示关闭）
    */
   constructor({
-    request, settings, getCurrentCid, api, now, setTimeout: setTimer, clearTimeout: clearTimer, sleep,
+    request, settings, getCurrentCid, api, now, setTimeout: setTimer, clearTimeout: clearTimer,
+    setInterval: setInt, clearInterval: clearInt, sleep,
     isPortalPage, enterPortal, cidPollMs,
   } = {}) {
     this.request = request;
@@ -3455,6 +3590,9 @@ class App {
     this.now = now || (() => Date.now());
     this._setTimeout = setTimer || ((fn, ms) => setTimeout(fn, ms));
     this._clearTimeout = clearTimer || ((id) => clearTimeout(id));
+    this._setInterval = setInt || ((fn, ms) => setInterval(fn, ms));
+    this._clearInterval = clearInt || ((id) => clearInterval(id));
+    this._hasCustomInterval = !!(setInt && clearInt);
     this._sleep = sleep || null;
     this.isPortalPage = isPortalPage || (() => false);
     this.enterPortal = enterPortal || null;
@@ -3462,20 +3600,28 @@ class App {
     this.s = this._fresh();
     this.view = 'input';
     this._settingsBack = 'input';
+    this._settingsStandalone = false;
     this._summaryQueued = false;
     this._footDirty = false;
     this._treeScrollQueued = false;
     this._progressScrollQueued = false;
     this._selectRefreshTimer = null;
+    this._pendingExpiryTimer = null;
     // 代号：每次开始 parse / unlock、每次换掉状态都 +1。异步步骤 await 回来后代号变了就放弃，
     // 不把上一个链接的清单 / 密钥写进新链接的状态。
     this._gen = 0;
     this._pickerGen = 0;
+    this._pathGen = 0;
+    this._startGen = 0;
     this._pendingLogin = null;
     this._loginGen = 0;
+    this._inflightIncoming = null;
     this._cidTimer = null;
     this._lastPageCid = null;
     this._selectControls = null;
+    this._customPos = false;
+    this._abortDrag = null;
+    this._resizeObserver = null;
   }
 
   _isSelectSessionView() {
@@ -3582,22 +3728,25 @@ class App {
 
   _fresh() {
     return {
-      inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
+      inputText: '', relayInput: '', confirmedRelayBase: null, needRelay: false, link: null, relay: null, meta: null, keys: null,
       manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
       targetCid: null, verifiedCid: null, followPageCid: true,
       pickerCid: '0', pickerPath: [], pickerDirs: null, pickerLoading: false, pickerError: '',
+      pickerTruncated: false, pickerUnsafeCidCount: 0,
       starting: false, error: '',
       // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post, expireAt, maxExpireAt, receivedAt}；card 为解密后的帖子卡片
       group: null, card: null, groupError: '',
     };
   }
 
-  /** 换成新的状态（丢弃当前链接 / 任务），释放大清单/虚拟滚动引用，并让进行中的异步步骤作废。 */
+  /** 换成新的状态（丢弃当前链接 / 任务），释放大清单/虚拟滚动/隐藏 DOM 引用，并让进行中的异步步骤作废。 */
   _reset(keep = {}) {
     this._clearSelectRefreshTimer();
     this._stopCidWatch();
     this._gen++;
     this._pickerGen++;
+    this._pathGen++;
+    this._startGen++;
     this._selectControls = null;
     this._treeVisible = null;
     this._treeRange = null;
@@ -3615,6 +3764,8 @@ class App {
     this.progressSummary = null;
     this.progressBar = null;
     this.progressState = null;
+    if (this.bodyEl) this.bodyEl.replaceChildren();
+    if (this.footEl) this.footEl.replaceChildren();
     this.s = { ...this._fresh(), ...keep };
   }
 
@@ -3667,46 +3818,134 @@ class App {
     this.titleEl = h('div', { class: 'title' }, 'dc115 秒传导入');
     this.bodyEl = h('div', { class: 'body' });
     this.footEl = h('div', { class: 'foot' });
+    this.settingsBtn = h('button', { class: 'icon', type: 'button', title: '设置', onclick: () => this.showSettings() }, '设置');
     const head = h('div', { class: 'head' }, this.titleEl,
-      h('button', { class: 'icon', type: 'button', title: '设置', onclick: () => this.showSettings() }, '设置'),
+      this.settingsBtn,
       h('button', { class: 'icon', type: 'button', title: '关闭', onclick: () => this.close() }, '×'));
-    if (typeof window !== 'undefined' && typeof head.addEventListener === 'function') {
-      head.addEventListener('mousedown', (ev) => {
-        if (ev.button !== 0 || (ev.target && ev.target.tagName === 'BUTTON')) return;
-        if (typeof this.overlay.getBoundingClientRect !== 'function') return;
-        const rect = this.overlay.getBoundingClientRect();
-        const startX = ev.clientX;
-        const startY = ev.clientY;
-        const origLeft = rect.left;
-        const origTop = rect.top;
-        const onMove = (me) => {
-          const maxX = Math.max(0, (window.innerWidth || 800) - rect.width);
-          const maxY = Math.max(0, (window.innerHeight || 600) - rect.height);
-          const nx = Math.min(maxX, Math.max(0, origLeft + me.clientX - startX));
-          const ny = Math.min(maxY, Math.max(0, origTop + me.clientY - startY));
-          this.overlay.style.left = `${nx}px`;
-          this.overlay.style.top = `${ny}px`;
-          this.overlay.style.right = 'auto';
-          this.overlay.style.bottom = 'auto';
-        };
-        const onUp = () => {
-          window.removeEventListener('mousemove', onMove);
-          window.removeEventListener('mouseup', onUp);
-        };
-        window.addEventListener('mousemove', onMove);
-        window.addEventListener('mouseup', onUp);
-        if (typeof ev.preventDefault === 'function') ev.preventDefault();
-      });
+    this._bindDrag(head);
+    this.dialogEl = h('div', { class: 'dialog', role: 'dialog' }, head, this.bodyEl, this.footEl);
+    this.overlay = h('div', { class: 'overlay', hidden: true }, this.dialogEl);
+    if (typeof ResizeObserver === 'function') {
+      try {
+        this._resizeObserver = new ResizeObserver(() => this._clampOverlayToViewport());
+        this._resizeObserver.observe(this.dialogEl);
+      } catch (e) {
+        this._resizeObserver = null;
+      }
     }
-    this.overlay = h('div', { class: 'overlay', hidden: true },
-      h('div', { class: 'dialog', role: 'dialog' }, head, this.bodyEl, this.footEl));
     root.append(h('style', { text: CSS }), this.fab, this.noticeEl, this.overlay);
     (document.body || document.documentElement).append(this.host);
   }
 
+  _bindDrag(head) {
+    if (typeof window === 'undefined' || typeof head.addEventListener !== 'function') return;
+    const isBtnTarget = (t) => !!(t && ((typeof t.closest === 'function' && t.closest('button')) || t.tagName === 'BUTTON'));
+    const begin = (ev, usePointer) => {
+      if (ev.button !== 0 || isBtnTarget(ev.target)) return;
+      if (usePointer && ev.isPrimary === false) return;
+      if (typeof this.overlay.getBoundingClientRect !== 'function') return;
+      if (this._abortDrag) this._abortDrag();
+      const rect = this.overlay.getBoundingClientRect();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      const pointerId = usePointer ? ev.pointerId : null;
+      if (usePointer && typeof head.setPointerCapture === 'function' && pointerId !== undefined) {
+        try { head.setPointerCapture(pointerId); } catch (e) { /* ignore */ }
+      }
+      const applyPos = (clientX, clientY) => {
+        const curRect = this.overlay.getBoundingClientRect();
+        const w = curRect.width || rect.width;
+        const hgt = curRect.height || rect.height;
+        const maxX = Math.max(0, (window.innerWidth || 800) - w);
+        const maxY = Math.max(0, (window.innerHeight || 600) - hgt);
+        const nx = Math.min(maxX, Math.max(0, origLeft + clientX - startX));
+        const ny = Math.min(maxY, Math.max(0, origTop + clientY - startY));
+        this._customPos = true;
+        this.overlay.style.left = `${nx}px`;
+        this.overlay.style.top = `${ny}px`;
+        this.overlay.style.right = 'auto';
+        this.overlay.style.bottom = 'auto';
+      };
+      const onMove = (me) => {
+        if (usePointer && pointerId !== undefined && me.pointerId !== pointerId) return;
+        applyPos(me.clientX, me.clientY);
+      };
+      const stop = () => {
+        this._abortDrag = null;
+        if (usePointer) {
+          head.removeEventListener('pointermove', onMove);
+          head.removeEventListener('pointerup', stop);
+          head.removeEventListener('pointercancel', stop);
+          head.removeEventListener('lostpointercapture', stop);
+          if (typeof head.releasePointerCapture === 'function' && pointerId !== undefined) {
+            try { head.releasePointerCapture(pointerId); } catch (e) { /* ignore */ }
+          }
+        } else {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', stop);
+        }
+        window.removeEventListener('blur', stop);
+      };
+      this._abortDrag = stop;
+      if (usePointer) {
+        head.addEventListener('pointermove', onMove);
+        head.addEventListener('pointerup', stop);
+        head.addEventListener('pointercancel', stop);
+        head.addEventListener('lostpointercapture', stop);
+      } else {
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', stop);
+      }
+      window.addEventListener('blur', stop);
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+    };
+    if (typeof PointerEvent !== 'undefined' && typeof head.setPointerCapture === 'function') {
+      head.addEventListener('pointerdown', (ev) => begin(ev, true));
+    } else {
+      head.addEventListener('mousedown', (ev) => begin(ev, false));
+    }
+  }
+
+  _clampOverlayToViewport() {
+    if (!this._customPos || !this.overlay || this.overlay.hidden) return;
+    if (typeof window === 'undefined' || typeof this.overlay.getBoundingClientRect !== 'function') return;
+    const rect = this.overlay.getBoundingClientRect();
+    const maxX = Math.max(0, (window.innerWidth || 800) - rect.width);
+    const maxY = Math.max(0, (window.innerHeight || 600) - rect.height);
+    const nx = Math.min(maxX, Math.max(0, rect.left));
+    const ny = Math.min(maxY, Math.max(0, rect.top));
+    this.overlay.style.left = `${nx}px`;
+    this.overlay.style.top = `${ny}px`;
+    this.overlay.style.right = 'auto';
+    this.overlay.style.bottom = 'auto';
+  }
+
+  onViewportResize() {
+    this._clampOverlayToViewport();
+    if (this.overlay && !this.overlay.hidden) {
+      if (this.view === 'select') this._renderTreeSlice(false);
+      else if (this.view === 'progress') this._renderProgressSlice(false);
+    }
+  }
+
+  onPageHidden() {
+    this._stopCidWatch();
+  }
+
+  onPageVisible() {
+    if (this.view === 'select' && this.overlay && !this.overlay.hidden && this.s.followPageCid) {
+      this.syncPageCid();
+      this._startCidWatch();
+    }
+    this.checkPendingLogin({ silent: true });
+  }
+
   async _checkLogin() {
     try {
-      await this.api.login();
+      if (typeof this.api.probeLogin === 'function') await this.api.probeLogin();
+      else await this.api.login();
       return this.isPortalPage() ? { status: 'portal' } : { status: 'logged_in' };
     } catch (e) {
       if (e instanceof AuthExpiredError) return { status: 'logged_out', error: e };
@@ -3730,11 +3969,37 @@ class App {
     }
     const r = parseShareInput(opts.text);
     if (r.error) return { valid: false, kind: 'link', error: linkErrorText(r) };
-    const host = this._relayHostFor(opts.text);
-    return { valid: true, kind: 'link', value: opts.text, relayHost: host, label: host ? `来自 ${host} 的分享链接` : '待导入的分享链接' };
+    // 普通短链 / dc115:// 只解析首行，暂存时只保留首行，避免无关尾随内容落盘
+    const value = r.kind === 'legacy'
+      ? String(opts.text || '')
+      : String(opts.text || '').replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, '').split(/\r?\n/)[0].replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, '');
+    const host = this._relayHostFor(value);
+    return { valid: true, kind: 'link', value, relayHost: host, label: host ? `来自 ${host} 的分享链接` : '待导入的分享链接' };
+  }
+
+  _clearPendingExpiryTimer() {
+    if (this._pendingExpiryTimer !== null) {
+      this._clearTimeout(this._pendingExpiryTimer);
+      this._pendingExpiryTimer = null;
+    }
+  }
+
+  _schedulePendingExpiryTimer(p) {
+    this._clearPendingExpiryTimer();
+    if (!p || !p.opts || !Number.isSafeInteger(p.savedAt) || p.savedAt <= 0) return;
+    const delayMs = Math.max(0, (p.savedAt + PENDING_HANDOFF_TTL_MS) - this.now());
+    const timer = this._setTimeout(() => {
+      this._pendingExpiryTimer = null;
+      if (this._pendingLogin !== p) return;
+      if (p.id) clearPendingHandoff(this.settings, p.id);
+      this._hideLoginNotice();
+    }, delayMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    this._pendingExpiryTimer = timer;
   }
 
   _hideLoginNotice() {
+    this._clearPendingExpiryTimer();
     this._pendingLogin = null;
     this.noticeEl.hidden = true;
     this.updateFab();
@@ -3742,7 +4007,7 @@ class App {
 
   dismissLoginNotice() {
     const p = this._pendingLogin;
-    this._loginGen++;
+    if (!this._inflightIncoming) this._loginGen++;
     if (p && p.id) clearPendingHandoff(this.settings, p.id);
     this._hideLoginNotice();
   }
@@ -3764,16 +4029,22 @@ class App {
     } else if (p.mode === 'portal') {
       title = '请先进入 115 网盘页面';
       body.push(h('div', {}, p.opts
-        ? `检测到已登录 115，但当前仍停留在入口页。已暂存${p.label}，请先点击「进入115生活」进入网盘页面，进入后将自动继续。`
+        ? (p.persisted
+          ? `检测到已登录 115，但当前仍停留在入口页。已暂存${p.label}，请先点击「进入115生活」进入网盘页面，进入后将自动继续。`
+          : `检测到已登录 115，但当前仍停留在入口页。无法将${p.label}写入油猴存储，仅保留在当前页面；刷新或跳转后需重新打开链接。`)
         : '检测到已登录 115，但当前仍停留在入口页。请先点击「进入115生活」进入网盘页面后再使用秒传导入。'));
+      if (p.warn) body.push(h('div', { class: 'warn' }, p.warn));
       if (p.feedback) body.push(h('div', { class: 'error' }, p.feedback));
       const enter = btn('进入115生活', () => (this.enterPortal ? this.enterPortal() : this.checkPendingLogin({ silent: false })), 'primary');
       foot.push(btn(p.opts ? '取消' : '关闭', () => this.dismissLoginNotice()), enter);
     } else if (p.mode === 'logged_out') {
       title = '请先登录 115 网页版';
       body.push(h('div', {}, p.opts
-        ? `已暂存${p.label}，请先在当前页面扫码或登录 115 账号，登录后将自动继续。`
+        ? (p.persisted
+          ? `已暂存${p.label}，请先在当前页面扫码或登录 115 账号，登录后将自动继续。`
+          : `无法将${p.label}写入油猴存储，仅保留在当前页面；请先登录账号并点击「我已登录，继续」（刷新页面后需重新打开链接）。`)
         : '请先在当前页面扫码或登录 115 账号，登录后即可使用秒传导入。'));
+      if (p.warn) body.push(h('div', { class: 'warn' }, p.warn));
       if (p.feedback) body.push(h('div', { class: 'error' }, p.feedback));
       const label = p.checking ? '检测中…' : (p.opts ? '我已登录，继续' : '我已登录');
       const primary = btn(label, () => this.checkPendingLogin({ silent: false }), 'primary');
@@ -3782,8 +4053,9 @@ class App {
     } else {
       title = '无法确认 115 登录状态';
       body.push(h('div', {}, p.opts
-        ? `已暂存${p.label}，检查 115 登录状态时出错；若确认已登录，可直接打开或重试检测。`
+        ? `已保留${p.label}（仅保存在当前页面内存），检查 115 登录状态时出错；若确认已登录，可直接打开或重试检测。`
         : '检查 115 登录状态时出错；若确认已登录，可直接打开或重试检测。'));
+      if (p.warn) body.push(h('div', { class: 'warn' }, p.warn));
       if (p.feedback) body.push(h('div', { class: 'error' }, p.feedback));
       const primary = btn(p.checking ? '检测中…' : '重试检测', () => this.checkPendingLogin({ silent: false }), 'primary');
       if (p.checking) primary.disabled = true;
@@ -3800,26 +4072,79 @@ class App {
     this.updateFab();
   }
 
+  _guardActiveJobForIncoming(opts) {
+    if (this.s.starting || (this.s.job && this.s.job.state === 'running')) {
+      this.flash('当前导入任务还在进行，新收到的链接未打开，请等它结束（或取消）后再试');
+      return 'running';
+    }
+    if (this.s.job && this.s.job.unfinishedCount() > 0) {
+      if (opts) this.open(opts);
+      return 'unfinished';
+    }
+    return null;
+  }
+
+  _persistPendingRecord(p) {
+    if (!p || !p.opts || p.id) return;
+    const info = this._describeIncoming(p.opts);
+    if (!info.valid) return;
+    const rec = writePendingHandoff(this.settings, info.kind, info.value, this.now());
+    p.savedAt = rec.savedAt;
+    if (rec.persisted) {
+      p.id = rec.id;
+      p.persisted = true;
+      p.warn = '';
+    } else {
+      p.id = null;
+      p.persisted = false;
+      p.warn = rec.reason === 'oversize'
+        ? '链接内容超过暂存上限，仅保留在当前页面，刷新后会丢失。'
+        : '油猴存储写入失败，仅保留在当前页面，刷新后会丢失。';
+    }
+    this._schedulePendingExpiryTimer(p);
+  }
+
   _forceOpenPending() {
     const p = this._pendingLogin;
     if (!p) return undefined;
+    if (this._guardActiveJobForIncoming(p.opts)) return undefined;
+    // P1-1：「仍要打开」同样校验 TTL 与跨标签记录一致性，防止打开已过期或已被他标签消费的旧载荷
+    if (p.id) {
+      const stored = readPendingHandoff(this.settings, this.now());
+      if (!stored || stored.id !== p.id) {
+        this._hideLoginNotice();
+        return undefined;
+      }
+      if (!clearPendingHandoff(this.settings, p.id)) {
+        this._hideLoginNotice();
+        return undefined;
+      }
+    } else if (p.opts && Number.isSafeInteger(p.savedAt) && p.savedAt > 0
+        && this.now() - p.savedAt > PENDING_HANDOFF_TTL_MS) {
+      this._hideLoginNotice();
+      return undefined;
+    }
     this._loginGen++;
-    if (p.id) clearPendingHandoff(this.settings, p.id);
     this._hideLoginNotice();
     this.overlay.hidden = false;
     return p.opts ? this._openIncoming(p.opts) : this.showInput();
   }
 
   _holdForLogin(opts, checkResult) {
+    this._stopCidWatch();
     this.overlay.hidden = true;
+    const mode = checkResult.status === 'portal' ? 'portal' : checkResult.status === 'logged_out' ? 'logged_out' : 'check_error';
     if (opts && (opts.text !== undefined || opts.group !== undefined)) {
       const info = this._describeIncoming(opts);
       if (!info.valid) {
+        this._clearPendingExpiryTimer();
         this._pendingLogin = {
           id: null,
           opts: null,
           label: '',
           savedAt: 0,
+          persisted: false,
+          warn: '',
           mode: 'invalid',
           checking: false,
           feedback: info.error,
@@ -3829,25 +4154,53 @@ class App {
       }
       this._reset();
       this.view = 'input';
+      const normalizedOpts = opts.group !== undefined ? { ...opts } : { ...opts, text: info.value };
+      // check_error（网络异常）无需跨页刷新恢复，敏感载荷仅留内存，不落盘到 GM 存储
+      if (mode === 'check_error') {
+        const p = {
+          id: null,
+          opts: normalizedOpts,
+          label: info.label,
+          savedAt: Math.floor(this.now()),
+          persisted: false,
+          warn: '',
+          mode,
+          checking: false,
+          feedback: errText(checkResult.error),
+        };
+        this._pendingLogin = p;
+        this._schedulePendingExpiryTimer(p);
+        this._renderLoginNotice();
+        return;
+      }
       const rec = writePendingHandoff(this.settings, info.kind, info.value, this.now());
-      this._pendingLogin = {
-        id: rec.id,
-        opts: { ...opts },
+      const p = {
+        id: rec.persisted ? rec.id : null,
+        opts: normalizedOpts,
         label: info.label,
         savedAt: rec.savedAt,
-        mode: checkResult.status === 'portal' ? 'portal' : checkResult.status === 'logged_out' ? 'logged_out' : 'check_error',
+        persisted: rec.persisted,
+        warn: rec.persisted ? '' : (rec.reason === 'oversize'
+          ? '链接内容超过暂存上限，仅保留在当前页面，刷新后会丢失。'
+          : '油猴存储写入失败，仅保留在当前页面，刷新后会丢失。'),
+        mode,
         checking: false,
-        feedback: checkResult.status === 'error' ? errText(checkResult.error) : '',
+        feedback: '',
       };
+      this._pendingLogin = p;
+      this._schedulePendingExpiryTimer(p);
       this._renderLoginNotice();
       return;
     }
+    this._clearPendingExpiryTimer();
     this._pendingLogin = {
       id: null,
       opts: null,
       label: '',
       savedAt: 0,
-      mode: checkResult.status === 'portal' ? 'portal' : checkResult.status === 'logged_out' ? 'logged_out' : 'check_error',
+      persisted: false,
+      warn: '',
+      mode,
       checking: false,
       feedback: checkResult.status === 'error' ? errText(checkResult.error) : '',
     };
@@ -3856,19 +4209,33 @@ class App {
 
   async _openIncomingChecked(opts) {
     const gen = ++this._loginGen;
-    const res = await this._checkLogin();
-    if (gen !== this._loginGen) return undefined;
-    if (res.status !== 'logged_in') {
-      this._holdForLogin(opts, res);
-      return undefined;
+    const run = (async () => {
+      const res = await this._checkLogin();
+      if (gen !== this._loginGen) return undefined;
+      if (this._guardActiveJobForIncoming(opts)) return undefined;
+      if (res.status !== 'logged_in') {
+        this._holdForLogin(opts, res);
+        return undefined;
+      }
+      // 只清理本标签自己此前持有的 pendingLogin（带 expectedId），绝不无条件清全局暂存
+      if (this._pendingLogin && this._pendingLogin.id) {
+        clearPendingHandoff(this.settings, this._pendingLogin.id);
+      }
+      this._hideLoginNotice();
+      this.overlay.hidden = false;
+      return this._openIncoming(opts);
+    })();
+    const slot = { gen, promise: run };
+    this._inflightIncoming = slot;
+    try {
+      return await run;
+    } finally {
+      if (this._inflightIncoming === slot) this._inflightIncoming = null;
     }
-    clearPendingHandoff(this.settings);
-    this._hideLoginNotice();
-    this.overlay.hidden = false;
-    return this._openIncoming(opts);
   }
 
   async resumePendingHandoff() {
+    if (this._inflightIncoming || this._guardActiveJobForIncoming(null)) return undefined;
     const stored = readPendingHandoff(this.settings, this.now());
     if (!stored) return undefined;
     return this._resumeStoredHandoff(stored);
@@ -3886,34 +4253,44 @@ class App {
     const gen = ++this._loginGen;
     const res = await this._checkLogin();
     if (gen !== this._loginGen) return undefined;
+    if (this._guardActiveJobForIncoming(opts)) return undefined;
     const latest = readPendingHandoff(this.settings, this.now());
     if (!latest || latest.id !== stored.id) {
       this._hideLoginNotice();
       return undefined;
     }
     if (res.status === 'logged_in') {
-      clearPendingHandoff(this.settings, stored.id);
+      if (!clearPendingHandoff(this.settings, stored.id)) {
+        this._hideLoginNotice();
+        return undefined;
+      }
       this._hideLoginNotice();
       this.overlay.hidden = false;
       return this._openIncoming(opts);
     }
+    this._stopCidWatch();
     this.overlay.hidden = true;
     this._reset();
     this.view = 'input';
-    this._pendingLogin = {
+    const p = {
       id: stored.id,
       opts,
       label: info.label,
       savedAt: stored.savedAt,
+      persisted: true,
+      warn: '',
       mode: res.status === 'portal' ? 'portal' : res.status === 'logged_out' ? 'logged_out' : 'check_error',
       checking: false,
       feedback: res.status === 'error' ? errText(res.error) : '',
     };
+    this._pendingLogin = p;
+    this._schedulePendingExpiryTimer(p);
     this._renderLoginNotice();
     return undefined;
   }
 
   async checkPendingLogin({ silent = false } = {}) {
+    if (this._inflightIncoming) return undefined;
     const p = this._pendingLogin;
     if (!p || p.mode === 'invalid' || p.checking) return undefined;
     if (silent && !this.overlay.hidden) return undefined;
@@ -3923,6 +4300,10 @@ class App {
         this._hideLoginNotice();
         return undefined;
       }
+    } else if (p.opts && Number.isSafeInteger(p.savedAt) && p.savedAt > 0
+        && this.now() - p.savedAt > PENDING_HANDOFF_TTL_MS) {
+      this._hideLoginNotice();
+      return undefined;
     }
     const prevMode = p.mode;
     p.checking = true;
@@ -3940,9 +4321,17 @@ class App {
         this._hideLoginNotice();
         return undefined;
       }
+    } else if (p.opts && Number.isSafeInteger(p.savedAt) && p.savedAt > 0
+        && this.now() - p.savedAt > PENDING_HANDOFF_TTL_MS) {
+      this._hideLoginNotice();
+      return undefined;
     }
     if (res.status === 'logged_in') {
-      if (p.id) clearPendingHandoff(this.settings, p.id);
+      if (this._guardActiveJobForIncoming(p.opts)) return undefined;
+      if (p.id && !clearPendingHandoff(this.settings, p.id)) {
+        this._hideLoginNotice();
+        return undefined;
+      }
       this._hideLoginNotice();
       this.overlay.hidden = false;
       return p.opts ? this._openIncoming(p.opts) : this.showInput();
@@ -3950,11 +4339,13 @@ class App {
     if (res.status === 'portal') {
       p.mode = 'portal';
       p.feedback = '';
+      if (p.opts && !p.id) this._persistPendingRecord(p);
       if (!silent || prevMode !== 'portal') this._renderLoginNotice();
       return undefined;
     }
     if (res.status === 'logged_out') {
       p.mode = 'logged_out';
+      if (p.opts && !p.id) this._persistPendingRecord(p);
       if (!silent) {
         p.feedback = '尚未检测到 115 登录，请先扫码或登录账号后再试';
         this._renderLoginNotice();
@@ -3988,9 +4379,9 @@ class App {
     }
     const job = this.s.job;
     if (opts.text !== undefined || opts.group !== undefined) {
-      if (job && job.state === 'running') {
+      if (this.s.starting || (job && job.state === 'running')) {
         this.overlay.hidden = false;
-        this.showProgress();
+        if (job) this.showProgress();
         this.flash('当前导入任务还在进行，请等它结束（或取消）后再打开新的分享链接');
         return undefined;
       }
@@ -4016,11 +4407,15 @@ class App {
       }
       return this._openIncomingChecked(opts);
     }
+    // P0-1：若已有在途的新链接登录检查，无参点击 FAB 直接复用，不再递增 _loginGen 误作废交接
+    if (this._inflightIncoming) return this._inflightIncoming.promise;
     if (this.s.job) {
+      if (this._pendingLogin && this._pendingLogin.mode === 'invalid') this._hideLoginNotice();
       this.overlay.hidden = false;
       return this.showProgress();
     }
     if (this.view === 'select' || this.view === 'picker' || this.view === 'password' || (this.view === 'group' && this.s.group)) {
+      if (this._pendingLogin && this._pendingLogin.mode === 'invalid') this._hideLoginNotice();
       this.overlay.hidden = false;
       return this.render();
     }
@@ -4036,6 +4431,7 @@ class App {
     const gen = ++this._loginGen;
     const res = await this._checkLogin();
     if (gen !== this._loginGen) return undefined;
+    if (this._inflightIncoming) return undefined;
     if (res.status !== 'logged_in') {
       this._holdForLogin(null, res);
       return undefined;
@@ -4052,13 +4448,17 @@ class App {
   _openLink({ text, auto, fromHash }) {
     this._reset({ inputText: text });
     if (auto && fromHash) {
-      const host = this._relayHostFor(text);
-      if (host) {
+      const relayBase = this._relayBaseFor(text);
+      if (relayBase) {
+        const u = new URL(relayBase);
         const s = this.s;
-        return this.showConfirm('打开分享链接', [
-          `来自网页的分享链接，将连接 Relay：${host}，是否继续？`,
+        s.confirmedRelayBase = relayBase;
+        const lines = [
+          `来自网页的分享链接，将连接 Relay：${u.host}，是否继续？`,
+          ...(u.protocol === 'http:' ? ['注意：该 Relay 使用未加密的 HTTP 连接（http://）。'] : []),
           '只有确认后才会向这个地址发送请求。不认识这个地址请点“取消”。',
-        ], {
+        ];
+        return this.showConfirm('打开分享链接', lines, {
           cancel: '取消',
           ok: '继续',
           onCancel: () => (this.s === s ? this.showInput() : undefined),
@@ -4071,14 +4471,25 @@ class App {
     return undefined;
   }
 
-  /** parse() 会连接的 Relay 主机；不会发请求（链接无效 / 旧格式 / 缺 Relay 地址）时返回 null。 */
-  _relayHostFor(text) {
+  /** parse() 会连接的规范化 Relay base；不会发请求（链接无效 / 旧格式 / 缺 Relay 地址）时返回 null。 */
+  _relayBaseFor(text) {
     const r = parseShareInput(text);
     if (r.error || r.kind === 'legacy') return null;
     const base = r.relay || this.settings.get('relayUrl', '');
     if (!base) return null;
     try {
-      return new URL(normalizeRelayBase(base)).host;
+      return normalizeRelayBase(base);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** parse() 会连接的 Relay 主机；不会发请求（链接无效 / 旧格式 / 缺 Relay 地址）时返回 null。 */
+  _relayHostFor(text) {
+    const base = this._relayBaseFor(text);
+    if (!base) return null;
+    try {
+      return new URL(base).host;
     } catch (e) {
       return null;
     }
@@ -4186,8 +4597,12 @@ class App {
   }
 
   close() {
+    if (this._abortDrag) this._abortDrag();
     this._stopCidWatch();
+    this._pathGen++;
+    this._startGen++;
     this.overlay.hidden = true;
+    this._settingsStandalone = false;
     if (this.view === 'settings') this.view = this._settingsBack || 'input';
     if (this.view === 'confirm' && this.s.group && !this.s.job) this._reset();
   }
@@ -4205,16 +4620,20 @@ class App {
     if (view !== 'select') {
       this._selectControls = null;
       this._stopCidWatch();
+      this._pathGen++;
     }
     this.view = view;
+    if (this.settingsBtn) this.settingsBtn.hidden = (view === 'confirm');
     this.titleEl.textContent = title;
     this.bodyEl.replaceChildren(...body.filter(Boolean));
     this.footEl.replaceChildren(...foot.filter(Boolean));
+    this._clampOverlayToViewport();
   }
 
   flash(text) {
     const el = h('div', { class: 'warn' }, text);
     this.bodyEl.prepend(el);
+    this._clampOverlayToViewport();
   }
 
   showLoading(text) {
@@ -4267,7 +4686,7 @@ class App {
     }
     s.legacy = false;
     s.link = r;
-    const base = r.relay || s.relayInput || this.settings.get('relayUrl', '');
+    const base = r.relay || s.relayInput || s.confirmedRelayBase || this.settings.get('relayUrl', '');
     if (!base) {
       s.needRelay = true;
       return this.showInput('该链接没有附带 Relay 地址，请填写');
@@ -4342,6 +4761,13 @@ class App {
 
   // ── 3. 勾选 + 目标目录 ──────────────────────────────────────────────────
 
+  _readPageCid() {
+    const raw = this.getCurrentCid();
+    if (raw === null || raw === undefined || raw === '') return null;
+    const str = String(raw).trim();
+    return /^\d+$/.test(str) ? str : null;
+  }
+
   showSelect() {
     const s = this.s;
     if (!s.tree) {
@@ -4352,8 +4778,14 @@ class App {
       const expandAll = s.tree.leafCount <= 200;
       for (const [path, node] of s.tree.dirs) if (path && (expandAll || node.parent === s.tree.root)) s.expanded.add(path);
     }
-    if (s.targetCid === null) s.targetCid = String(this.getCurrentCid() || '0');
-    this._lastPageCid = String(this.getCurrentCid() || '0');
+    // P0-2 & P0-4：同一轮渲染只读一次网页 cid；跟随模式下回到 select 立即同步最新有效网页 cid，读不到则保留上次目标
+    const pageCid = this._readPageCid();
+    if (s.targetCid === null) {
+      s.targetCid = pageCid !== null ? pageCid : '0';
+    } else if (s.followPageCid && pageCid !== null) {
+      s.targetCid = pageCid;
+    }
+    this._lastPageCid = pageCid;
     const m = s.manifest;
     const g = s.group;
     const totalSize = m.items.reduce((acc, it) => acc + it.size, 0);
@@ -4398,11 +4830,14 @@ class App {
     const pathEl = h('span', { class: 'path' });
     const followEl = h('span', { class: 'hint' });
     const updateFollowHint = () => {
-      followEl.textContent = s.followPageCid ? '随网页目录同步' : '已手动选定';
+      if (!s.followPageCid) followEl.textContent = '已手动选定';
+      else if (this._lastPageCid === null) followEl.textContent = '随网页目录同步（暂未识别网页目录）';
+      else followEl.textContent = '随网页目录同步';
     };
     updateFollowHint();
     const refreshPath = async () => {
       const cid = cidInput.value.trim();
+      const pgen = ++this._pathGen;
       if (!/^\d+$/.test(cid)) {
         pathEl.textContent = 'cid 只能是数字';
         return;
@@ -4415,23 +4850,28 @@ class App {
       pathEl.textContent = '读取中…';
       try {
         const chain = await this.api.folderPath(cid);
+        if (pgen !== this._pathGen || this.s !== s || this.view !== 'select' || cidInput.value.trim() !== cid) return;
         s.verifiedCid = cid;
-        if (cidInput.value.trim() === cid) pathEl.textContent = `根目录/${chain.map((p) => p.name).join('/')}`;
+        pathEl.textContent = `根目录/${chain.map((p) => p.name).join('/')}`;
       } catch (e) {
+        if (pgen !== this._pathGen || this.s !== s || this.view !== 'select' || cidInput.value.trim() !== cid) return;
         if (s.verifiedCid === cid) s.verifiedCid = null;
-        if (cidInput.value.trim() === cid) pathEl.textContent = `（无法读取：${errText(e)}）`;
+        pathEl.textContent = `（无法读取：${errText(e)}）`;
       }
     };
     cidInput.addEventListener('input', () => {
+      this._startGen++;
       s.followPageCid = false;
+      this._stopCidWatch();
       updateFollowHint();
     });
     cidInput.addEventListener('change', () => {
+      this._startGen++;
       s.followPageCid = false;
+      this._stopCidWatch();
       updateFollowHint();
       refreshPath();
     });
-    refreshPath();
 
     this.setView('select', '选择要导入的文件', [
       info, ...warns, this.treeEl,
@@ -4440,12 +4880,18 @@ class App {
         pathEl,
         btn('选择目录', () => this.showFolderPicker(cidInput.value.trim())),
         btn('当前目录', () => {
-          const cur = String(this.getCurrentCid() || '0');
+          this._startGen++;
+          const cur = this._readPageCid();
           s.followPageCid = true;
           this._lastPageCid = cur;
-          cidInput.value = cur;
+          if (cur !== null) {
+            cidInput.value = cur;
+            refreshPath();
+          } else {
+            this.flash('当前暂无法从 115 页面读取目录 cid，已保留原目标目录');
+          }
           updateFollowHint();
-          refreshPath();
+          this._startCidWatch();
         })),
       h('div', { class: 'target-sub' }, h('span', {}, 'cid'), cidInput, followEl),
     ], [
@@ -4459,6 +4905,7 @@ class App {
       }),
       btn('开始导入', () => this.startJob(cidInput.value.trim()), 'primary'),
     ]);
+    refreshPath();
     this._selectControls = { cidInput, refreshPath, updateFollowHint };
     this._startCidWatch();
     // P0-R6：必须在 setView('select', ...) 之后启动勾选页保活，否则首次从 group 视图进入时会被拦截
@@ -4473,30 +4920,42 @@ class App {
 
   _startCidWatch() {
     this._stopCidWatch();
-    if (typeof window === 'undefined' || !(this.cidPollMs > 0)) return;
-    this._cidTimer = setInterval(() => this.syncPageCid(), this.cidPollMs);
+    if (!(this.cidPollMs > 0)) return;
+    if (!this._hasCustomInterval && typeof window === 'undefined') return;
+    if (this.view !== 'select' || !this.overlay || this.overlay.hidden || !this.s.followPageCid || this.s.starting) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    this._cidTimer = this._setInterval(() => this.syncPageCid(), this.cidPollMs);
     if (this._cidTimer && typeof this._cidTimer.unref === 'function') this._cidTimer.unref();
   }
 
   _stopCidWatch() {
-    if (this._cidTimer) {
-      clearInterval(this._cidTimer);
+    if (this._cidTimer !== null) {
+      this._clearInterval(this._cidTimer);
       this._cidTimer = null;
     }
   }
 
   syncPageCid() {
-    if (this.view !== 'select' || this.overlay.hidden || !this._selectControls) return;
-    const pageCid = String(this.getCurrentCid() || '0');
-    if (pageCid === this._lastPageCid) return;
-    this._lastPageCid = pageCid;
+    if (this.view !== 'select' || this.overlay.hidden || !this._selectControls || this.s.starting) return;
     if (!this.s.followPageCid) return;
-    const { cidInput, refreshPath } = this._selectControls;
+    const pageCid = this._readPageCid();
+    if (pageCid === null) {
+      if (this._lastPageCid !== null) {
+        this._lastPageCid = null;
+        this._selectControls.updateFollowHint();
+      }
+      return;
+    }
+    if (pageCid === this._lastPageCid && this._selectControls.cidInput.value.trim() === pageCid) return;
+    this._lastPageCid = pageCid;
+    const { cidInput, refreshPath, updateFollowHint } = this._selectControls;
     cidInput.value = pageCid;
+    updateFollowHint();
     refreshPath();
   }
 
   showFolderPicker(cid) {
+    this._startGen++;
     const target = /^\d+$/.test(String(cid ?? '')) ? String(cid) : (this.s.targetCid || '0');
     return this.loadFolderPicker(target);
   }
@@ -4506,16 +4965,21 @@ class App {
     const stale = this._beginPicker();
     const s = this.s;
     s.pickerCid = target;
+    s.pickerPath = [];
     s.pickerDirs = null;
+    s.pickerTruncated = false;
+    s.pickerUnsafeCidCount = 0;
     s.pickerLoading = true;
     s.pickerError = '';
     this._renderPicker();
     try {
-      const res = await this.api.listSubdirs(target);
-      if (stale() || this.view !== 'picker') return undefined;
+      const res = await this.api.listSubdirs(target, { isCancelled: stale });
+      if (stale() || res.cancelled || this.view !== 'picker') return undefined;
       s.pickerCid = res.cid;
       s.pickerPath = res.path;
       s.pickerDirs = [...res.dirs].sort((a, b) => DIR_COLLATOR.compare(a.name, b.name));
+      s.pickerTruncated = !!res.truncated;
+      s.pickerUnsafeCidCount = res.unsafeCidCount || 0;
       s.pickerLoading = false;
       return this._renderPicker();
     } catch (e) {
@@ -4534,13 +4998,25 @@ class App {
       onclick: () => this.loadFolderPicker('0'),
     }, '根目录')];
     const pathChain = s.pickerCid === '0' ? [] : (s.pickerPath || []);
-    for (const seg of pathChain) {
+    if (s.pickerLoading && s.pickerCid !== '0') {
       crumbs.push(h('span', {}, '/'));
-      crumbs.push(h('button', {
-        class: `crumb ${seg.cid === s.pickerCid ? 'current' : ''}`.trim(),
-        type: 'button',
-        onclick: () => this.loadFolderPicker(seg.cid),
-      }, seg.name));
+      crumbs.push(h('span', { class: 'crumb current' }, `cid ${s.pickerCid}`));
+    } else if (!s.pickerError) {
+      for (const seg of pathChain) {
+        crumbs.push(h('span', {}, '/'));
+        crumbs.push(h('button', {
+          class: `crumb ${seg.cid === s.pickerCid ? 'current' : ''}`.trim(),
+          type: 'button',
+          onclick: () => this.loadFolderPicker(seg.cid),
+        }, seg.name));
+      }
+    }
+    const warns = [];
+    if (s.pickerTruncated) {
+      warns.push(h('div', { class: 'warn' }, '子目录超过 10000 个，仅展示前 10 页；若未找到目标目录，可返回后手动输入 cid 或在 115 网页中进入该目录。'));
+    }
+    if (s.pickerUnsafeCidCount > 0) {
+      warns.push(h('div', { class: 'warn' }, `有 ${s.pickerUnsafeCidCount} 个子目录的 cid 精度异常已跳过，请改用网页切换或手动输入 cid。`));
     }
     let listChildren;
     if (s.pickerLoading) {
@@ -4557,6 +5033,7 @@ class App {
       }, d.name));
     }
     const saveBtn = btn('保存到此目录', () => {
+      this._startGen++;
       s.targetCid = s.pickerCid;
       s.verifiedCid = s.pickerCid;
       s.followPageCid = false;
@@ -4569,13 +5046,17 @@ class App {
         this._pickerGen++;
         this.showSelect();
       }),
-      btn('网页当前目录', () => this.loadFolderPicker(String(this.getCurrentCid() || '0'))),
+      btn('网页当前目录', () => {
+        const cur = this._readPageCid();
+        this.loadFolderPicker(cur !== null ? cur : '0');
+      }),
       s.pickerError ? btn('重试', () => this.loadFolderPicker(s.pickerCid)) : null,
       h('span', { class: 'spacer' }),
       saveBtn,
     ];
     this.setView('picker', '选择保存目录', [
       h('div', { class: 'crumbs' }, ...crumbs),
+      ...warns,
       h('div', { class: 'picker-list' }, ...listChildren),
     ], foot);
   }
@@ -4677,21 +5158,33 @@ class App {
     const items = s.selection.selectedItems();
     const emptyDirs = s.selection.selectedEmptyDirs();
     if (!items.length && !emptyDirs.length) return this.flash('请至少勾选一个文件');
+    const startGen = ++this._startGen;
+    const sessionGen = this._gen;
     // 非根目录必须先确认它存在：115 列举不存在的 cid 时可能返回根目录，任务会误跑到根目录里
     if (cid !== '0' && s.verifiedCid !== cid) {
       s.starting = true;
+      this._stopCidWatch();
       try {
         await this.api.folderPath(cid);
-        s.verifiedCid = cid;
+        if (this.s === s && this._gen === sessionGen && this._startGen === startGen) {
+          s.verifiedCid = cid;
+        }
       } catch (e) {
-        if (this.s === s && this.view === 'select') {
+        if (this.s === s && this._gen === sessionGen && this._startGen === startGen && this.view === 'select') {
           this.flash(`无法确认目标目录 cid=${cid}：${errText(e)}。请检查 cid，或点“当前目录”`);
         }
         return undefined;
       } finally {
         s.starting = false;
+        if (this.s === s && this.view === 'select' && !s.job && !this.overlay.hidden) {
+          this._startCidWatch();
+        }
       }
-      if (this.s !== s || this.view !== 'select') return undefined;
+      const currentInputCid = this._selectControls ? this._selectControls.cidInput.value.trim() : s.targetCid;
+      if (this.s !== s || this._gen !== sessionGen || this._startGen !== startGen
+          || this.view !== 'select' || currentInputCid !== cid) {
+        return undefined;
+      }
     }
     this._clearSelectRefreshTimer();
     s.targetCid = cid;
@@ -4895,6 +5388,7 @@ class App {
     }
     this.footEl.replaceChildren(...buttons);
     this.renderProgressHead();
+    this._clampOverlayToViewport();
   }
 
   updateFab() {
@@ -4914,11 +5408,15 @@ class App {
   // ── 设置 ───────────────────────────────────────────────────────────────
 
   showSettings({ standalone = false } = {}) {
-    const back = this.view === 'settings' ? (this._settingsBack || 'input') : this.view;
+    if (this.view === 'settings') return;
+    const back = this.view;
     this._settingsBack = back;
+    this._settingsStandalone = !!standalone;
     const leave = () => {
+      const wasStandalone = this._settingsStandalone;
+      this._settingsStandalone = false;
       this.view = back;
-      if (standalone && this._pendingLogin) this.close();
+      if (wasStandalone) this.close();
       else this.render();
     };
     const relay = h('input', { class: 'text', type: 'text', placeholder: '留空 = 不使用默认 Relay' });
@@ -4956,7 +5454,8 @@ class App {
 
 module.exports = {
   App, linkErrorText, h,
-  PENDING_HANDOFF_KEY, PENDING_HANDOFF_TTL_MS, readPendingHandoff, writePendingHandoff, clearPendingHandoff,
+  PENDING_HANDOFF_KEY, PENDING_HANDOFF_TTL_MS, PENDING_HANDOFF_MAX_CHARS,
+  readPendingHandoff, writePendingHandoff, clearPendingHandoff,
 };
 },
 };

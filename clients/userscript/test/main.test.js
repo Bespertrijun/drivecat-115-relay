@@ -279,22 +279,38 @@ test('logged-out #dc115= / #dc115g= scrubs at document-start, stores via GM_setV
   assert.deepEqual(g.relayGm, []);
 });
 
-test('isPortalPage / portalEntryUrl detection across portal and wangpan routes', () => {
-  const { isPortalPage, portalEntryUrl } = require('../src/main');
+test('isPortalPage / portalEntryUrl / detectCurrentCid detection across portal and wangpan routes', () => {
+  const { isPortalPage, portalEntryUrl, detectCurrentCid } = require('../src/main');
   const docWith = (map) => ({ querySelector: (sel) => map[sel] || null });
 
   assert.equal(isPortalPage(docWith({}), { pathname: '/', search: '', href: 'https://115.com/' }), true);
   assert.equal(isPortalPage(docWith({}), { pathname: '/', search: '?goto=http%3A%2F%2F115.com%2F%3Fmode%3Dwangpan', href: 'https://115.com/?goto=http%3A%2F%2F115.com%2F%3Fmode%3Dwangpan' }), true);
+  assert.equal(isPortalPage(docWith({}), { pathname: '/', search: '?mode=other', href: 'https://115.com/?mode=other' }), true);
   assert.equal(isPortalPage(docWith({ '#js-login_box': {} }), { pathname: '/other', search: '?cid=0', href: 'https://115.com/other?cid=0' }), true);
+  // 隐藏残留的 #js-login_box 不误判为入口页
+  assert.equal(isPortalPage(docWith({ '#js-login_box': { hidden: true } }), { pathname: '/storage/allfiles', search: '?cid=0', href: 'https://115.com/storage/allfiles?cid=0' }), false);
+  assert.equal(isPortalPage(docWith({ '#js-login_box': { style: { display: 'none' } } }), { pathname: '/storage/allfiles', search: '?cid=0', href: 'https://115.com/storage/allfiles?cid=0' }), false);
   assert.equal(isPortalPage(docWith({}), { pathname: '/storage/allfiles', search: '?cid=0&mode=wangpan', href: 'https://115.com/storage/allfiles?cid=0&mode=wangpan' }), false);
   assert.equal(isPortalPage(docWith({}), { pathname: '/', search: '?cid=0&offset=0&mode=wangpan', href: 'https://115.com/?cid=0&offset=0&mode=wangpan' }), false);
   assert.equal(isPortalPage(docWith({ 'iframe[name="wangpan"], iframe#wangpan': {}, '#js-login_box': {} }), { pathname: '/', search: '', href: 'https://115.com/' }), false);
 
-  assert.equal(portalEntryUrl(docWith({})), 'https://115.com/storage/allfiles?cid=0&mode=wangpan');
-  assert.equal(
-    portalEntryUrl(docWith({ '#js-login_box a[href*="mode=wangpan"]': { href: '//115.com/storage/allfiles?cid=0&mode=wangpan' } })),
-    'https://115.com/storage/allfiles?cid=0&mode=wangpan',
-  );
+  // portalEntryUrl 严格校验 115.com、无端口/凭据、真实 mode=wangpan、白名单路径并强制 https 且去 hash
+  const DEF = 'https://115.com/storage/allfiles?cid=0&mode=wangpan';
+  const entry = (href) => portalEntryUrl(docWith({ '#js-login_box a[href*="mode=wangpan"]': { href } }));
+  assert.equal(portalEntryUrl(docWith({})), DEF);
+  assert.equal(entry('//115.com/storage/allfiles?cid=0&mode=wangpan'), DEF);
+  assert.equal(entry('http://115.com/?cid=0&mode=wangpan#frag'), 'https://115.com/?cid=0&mode=wangpan');
+  assert.equal(entry('https://evil.example/?mode=wangpan'), DEF);
+  assert.equal(entry('https://115.com:8443/storage/allfiles?mode=wangpan'), DEF);
+  assert.equal(entry('https://user:pw@115.com/storage/allfiles?mode=wangpan'), DEF);
+  assert.equal(entry('https://115.com/other?mode=wangpan'), DEF);
+  assert.equal(entry('https://115.com/?goto=mode%3Dwangpan'), DEF);
+
+  // detectCurrentCid 区分显式根目录 0 与无法读取（null）
+  assert.equal(detectCurrentCid(docWith({}), { href: 'https://115.com/storage/allfiles?cid=0&mode=wangpan' }), '0');
+  assert.equal(detectCurrentCid(docWith({}), { href: 'https://115.com/storage/allfiles?cid=98765' }), '98765');
+  assert.equal(detectCurrentCid(docWith({}), { href: 'https://115.com/storage/allfiles' }), null);
+  assert.equal(detectCurrentCid(docWith({ 'iframe[name="wangpan"], iframe#wangpan': { contentWindow: null } }), { href: 'https://115.com/' }), null);
 });
 
 test('logged-in portal page holds handoff in non-blocking notice, enters wangpan, and popstate syncs cid', async () => {
@@ -343,4 +359,6 @@ test('logged-in portal page holds handoff in non-blocking notice, enters wangpan
   w.loc.href = 'https://115.com/storage/allfiles?cid=12345&mode=wangpan';
   for (const fn of w.winListeners.popstate) fn();
   assert.equal(cidInput.value, '12345');
+  // 结束测试前关闭浮窗，避免残留轮询定时器
+  button(w.doc.body, '×').click();
 });

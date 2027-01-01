@@ -85,6 +85,18 @@ function errorCode(result) {
   return null;
 }
 
+/** 将服务端返回的 cid 规范为无损数字字符串；不安全的大整数（超过 MAX_SAFE_INTEGER）或非数字返回 null。 */
+function safeCidStr(raw) {
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    return /^\d+$/.test(s) ? s : null;
+  }
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : null;
+  }
+  return null;
+}
+
 /** 列表条目 → 文件信息：没有 fid 的是目录（cid 是它自己的 id），文件的 cid 是父目录。 */
 function toEntry(f) {
   const isDir = !Object.prototype.hasOwnProperty.call(f, 'fid');
@@ -150,20 +162,29 @@ class Api115 {
   }
 
   /** 校验登录态；凭证确定失效时抛 AuthExpiredError，响应无法解析时抛 Api115Error。 */
-  async login() {
+  async login({ updateCache = true } = {}) {
     const data = await this._json({ url: API_UPLOAD_INFO });
     if (!Object.keys(data).length) {
       throw new Api115Error('115 登录检查失败：uploadinfo 响应为空或无法解析', { kind: 'parse' });
     }
     const uid = data.user_id;
     if (uid && !['', 'None', '0'].includes(String(uid))) {
-      this.userId = String(uid);
-      this.userkey = data.userkey ? String(data.userkey) : null;
+      if (updateCache) {
+        this.userId = String(uid);
+        this.userkey = data.userkey ? String(data.userkey) : null;
+      }
       return true;
     }
-    this.userId = null;
-    this.userkey = null;
+    if (updateCache) {
+      this.userId = null;
+      this.userkey = null;
+    }
     throw new AuthExpiredError('115 登录已失效，请在 115 网页重新登录后点“继续”');
+  }
+
+  /** 只读登录态探测：不改写 this.userId / this.userkey，避免预检查并发污染正在运行的 ImportJob。 */
+  async probeLogin() {
+    return this.login({ updateCache: false });
   }
 
   /** @param {{force?: boolean}} [opts] force：不用缓存的 user_id / userkey，重新读一次（每次任务开始时用，防止换了账号） */
@@ -285,13 +306,24 @@ class Api115 {
     throw new Api115Error(`115 列举 cid=${cid} 超过 ${LIST_MAX_PAGES} 页上限`, { kind: 'list' });
   }
 
-  /** 列举目录下的子目录及完整面包屑路径（界面选目录用）：{ cid, path: [{cid, name}], dirs: [{cid, name}] }。 */
-  async listSubdirs(cid) {
-    const target = String(cid ?? '0');
+  /**
+   * 列举目录下的子目录及完整面包屑路径（界面选目录用）：
+   * { cid, path: [{cid, name}], dirs: [{cid, name}], truncated, unsafeCidCount? }。
+   * 支持 isCancelled 回调在分页间提前中止，防御 19 位不安全数值 CID 与短页提前截断。
+   */
+  async listSubdirs(cid, { isCancelled } = {}) {
+    const target = safeCidStr(cid ?? '0');
+    if (target === null) {
+      throw new Api115Error(`无效的目录 cid：${cid}`, { kind: 'list' });
+    }
     const dirs = [];
     let path = [];
     let offset = 0;
-    for (let page = 0; page < 10; page++) {
+    let truncated = false;
+    let unsafeCidCount = 0;
+    const maxPages = 10;
+    for (let page = 0; page < maxPages; page++) {
+      if (isCancelled && isCancelled()) return { cid: target, path, dirs, truncated: false, cancelled: true };
       const params = [
         ['aid', '1'], ['cid', target], ['o', 'user_ptime'], ['asc', '0'],
         ['offset', String(offset)], ['show_dir', '1'], ['limit', String(LIST_PAGE_LIMIT)],
@@ -302,24 +334,52 @@ class Api115 {
         offset,
         missingMsg: () => `目录 ${target} 不存在`,
       });
-      if (page === 0) {
-        path = target === '0' ? [] : (Array.isArray(data.path) ? data.path : [])
-          .filter((p) => String(p.cid) !== '0')
-          .map((p) => ({ cid: String(p.cid), name: String(p.name || p.cid) }));
+      if (isCancelled && isCancelled()) return { cid: target, path, dirs, truncated: false, cancelled: true };
+      if (!Array.isArray(data.data)) {
+        throw new Api115Error(`115 列举 cid=${target} 响应缺少目录列表`, { kind: 'list' });
       }
-      const raw = Array.isArray(data.data) ? data.data : [];
+      if (page === 0) {
+        if (target === '0') {
+          path = [];
+        } else {
+          const rawPath = Array.isArray(data.path) ? data.path : [];
+          path = [];
+          for (const p of rawPath) {
+            const pcid = safeCidStr(p && p.cid);
+            if (!pcid || pcid === '0') continue;
+            path.push({ cid: pcid, name: String(p.name || pcid) });
+          }
+        }
+      }
+      const raw = data.data;
       let sawFile = false;
       for (const item of raw) {
-        const entry = toEntry(item);
-        if (entry.isDir) dirs.push({ cid: entry.id, name: entry.name });
-        else sawFile = true;
+        if (!item || typeof item !== 'object') continue;
+        const isDir = !Object.prototype.hasOwnProperty.call(item, 'fid');
+        if (isDir) {
+          const dcid = safeCidStr(item.cid);
+          if (dcid && dcid !== '0') {
+            dirs.push({ cid: dcid, name: typeof item.n === 'string' ? item.n : String(item.n ?? dcid) });
+          } else {
+            unsafeCidCount++;
+          }
+        } else {
+          sawFile = true;
+        }
       }
       const count = parseInt(data.count || 0, 10) || 0;
-      if (raw.length < LIST_PAGE_LIMIT || sawFile) break;
+      if (raw.length === 0 || sawFile) break;
       offset += raw.length;
-      if (count > 0 && offset >= count) break;
+      if (count > 0) {
+        if (offset >= count) break;
+      } else if (raw.length < LIST_PAGE_LIMIT) {
+        break;
+      }
+      if (page === maxPages - 1) truncated = true;
     }
-    return { cid: target, path, dirs };
+    const out = { cid: target, path, dirs, truncated };
+    if (unsafeCidCount > 0) out.unsafeCidCount = unsafeCidCount;
+    return out;
   }
 
   /**
@@ -352,6 +412,6 @@ class Api115 {
 }
 
 module.exports = {
-  Api115, AuthExpiredError, Api115Error, quotePlus, urlencode, toEntry, sameCid, MKDIR_EXISTS,
+  Api115, AuthExpiredError, Api115Error, quotePlus, urlencode, toEntry, sameCid, safeCidStr, MKDIR_EXISTS,
   APP_VERSION, BASE_HEADERS, API_UPLOAD_INFO, API_FILE_LIST, API_DIR_ADD, API_UPLOAD_INIT,
 };

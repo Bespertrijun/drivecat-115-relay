@@ -199,6 +199,7 @@ test('listSubdirs returns dirs only, breadcrumb path, record_open_time=0, and st
     cid: movies,
     path: [{ cid: movies, name: 'Movies' }],
     dirs: [{ cid: sub, name: '4K' }],
+    truncated: false,
   });
   const reqUrl = new URL(fake.calls.at(-1).req.url);
   assert.equal(reqUrl.searchParams.get('record_open_time'), '0');
@@ -219,5 +220,101 @@ test('listSubdirs returns dirs only, breadcrumb path, record_open_time=0, and st
   });
   const r2 = await mixed.listSubdirs('1');
   assert.equal(calls.length, 1);
-  assert.deepEqual(r2, { cid: '1', path: [{ cid: '1', name: 'One' }], dirs: [{ cid: '20', name: 'DirA' }] });
+  assert.deepEqual(r2, { cid: '1', path: [{ cid: '1', name: 'One' }], dirs: [{ cid: '20', name: 'DirA' }], truncated: false });
+});
+
+test('probeLogin checks auth without mutating cached userId/userkey', async () => {
+  const fake = new Fake115();
+  const api = new Api115({ request: router(fake).request });
+  await api.login();
+  assert.equal(api.userId, '1001');
+  assert.equal(api.userkey, 'UKEY9');
+
+  // 服务端切账号或登出时，probeLogin 不污染正在运行任务依赖的缓存字段
+  fake.userId = '99999';
+  fake.userkey = 'OTHER_KEY';
+  assert.equal(await api.probeLogin(), true);
+  assert.equal(api.userId, '1001');
+  assert.equal(api.userkey, 'UKEY9');
+
+  fake.loggedIn = false;
+  await assert.rejects(api.probeLogin(), AuthExpiredError);
+  assert.equal(api.userId, '1001');
+  assert.equal(api.userkey, 'UKEY9');
+});
+
+test('listSubdirs handles short pages, 10-page truncation, cancellation, missing data, and 19-digit CID safety', async () => {
+  // 1. 短页（每页 200 < 1000）但 count=350 时继续翻页，不提前截断
+  const shortOffsets = [];
+  const shortApi = new Api115({
+    request: async (req) => {
+      const off = Number(new URL(req.url).searchParams.get('offset'));
+      shortOffsets.push(off);
+      const size = off === 0 ? 200 : 150;
+      const data = Array.from({ length: size }, (_, i) => ({ cid: String(1000 + off + i), pid: '0', n: `D${off + i}` }));
+      return { status: 200, body: JSON.stringify({ state: true, cid: '0', count: 350, offset: off, data }) };
+    },
+  });
+  const rShort = await shortApi.listSubdirs('0');
+  assert.deepEqual(shortOffsets, [0, 200]);
+  assert.equal(rShort.dirs.length, 350);
+  assert.equal(rShort.truncated, false);
+
+  // 2. 达到 10 页上限仍未读完：返回 truncated: true
+  let truncPages = 0;
+  const truncApi = new Api115({
+    request: async (req) => {
+      const off = Number(new URL(req.url).searchParams.get('offset'));
+      truncPages++;
+      const data = Array.from({ length: 1000 }, (_, i) => ({ cid: String(10000 + off + i), pid: '0', n: `T${off + i}` }));
+      return { status: 200, body: JSON.stringify({ state: true, cid: '0', count: 12000, offset: off, data }) };
+    },
+  });
+  const rTrunc = await truncApi.listSubdirs('0');
+  assert.equal(truncPages, 10);
+  assert.equal(rTrunc.dirs.length, 10000);
+  assert.equal(rTrunc.truncated, true);
+
+  // 3. 分页间 isCancelled 立即中止后续翻页
+  let cancelCalls = 0;
+  let cancelled = false;
+  const cancelApi = new Api115({
+    request: async (req) => {
+      cancelCalls++;
+      const off = Number(new URL(req.url).searchParams.get('offset'));
+      cancelled = true;
+      const data = Array.from({ length: 1000 }, (_, i) => ({ cid: String(100 + off + i), pid: '0', n: `C${i}` }));
+      return { status: 200, body: JSON.stringify({ state: true, cid: '0', count: 5000, offset: off, data }) };
+    },
+  });
+  const rCancel = await cancelApi.listSubdirs('0', { isCancelled: () => cancelled });
+  assert.equal(cancelCalls, 1);
+  assert.equal(rCancel.cancelled, true);
+
+  // 4. 缺少 data.data 数组抛错，不伪装成空目录
+  const badApi = new Api115({
+    request: async () => ({ status: 200, body: JSON.stringify({ state: true, cid: '0', count: 0, offset: 0 }) }),
+  });
+  await assert.rejects(badApi.listSubdirs('0'), /缺少目录列表/);
+
+  // 5. 19 位字符串 CID 完整保留；超出 MAX_SAFE_INTEGER 的数值 CID 跳过并计数，不回退根目录
+  const cid19 = '2797483620349741229';
+  const cidApi = new Api115({
+    request: async () => ({
+      status: 200,
+      body: JSON.stringify({
+        state: true,
+        cid: '0',
+        count: 2,
+        offset: 0,
+        data: [
+          { cid: cid19, pid: '0', n: 'Safe19' },
+          { cid: 2797483620349741300, pid: '0', n: 'UnsafeNum19' },
+        ],
+      }),
+    }),
+  });
+  const rCid = await cidApi.listSubdirs('0');
+  assert.deepEqual(rCid.dirs, [{ cid: cid19, name: 'Safe19' }]);
+  assert.equal(rCid.unsafeCidCount, 1);
 });
