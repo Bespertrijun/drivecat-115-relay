@@ -280,12 +280,16 @@ class FakeGroupRelay {
       online_seeders: 1, ...post,
     };
     this.tokenValid = true;
+    this.tokenExpireAt = null;
     this.seeders = []; // { name, answer(body) → sha1 }
     this.refs = new Map(); // provider_ref → 保种者名
     this.quarantined = new Set(); // 被 challenge-feedback 举报、在该帖上隔离的保种者
     this.forced = new Map(); // item_id → [{status, error}]：选保种者之前直接返回
     this.challenges = []; // { item_id, start, end, ts, avoid, macOk, seeder, ref }
     this.feedback = [];
+    this.refreshes = [];
+    this.refreshUnsupported = false;
+    this.maxExpireAt = null;
     this.calls = [];
     this.refCounter = 0;
   }
@@ -301,14 +305,29 @@ class FakeGroupRelay {
   async handle(req) {
     const url = new URL(req.url);
     this.calls.push({ path: url.pathname, req });
-    const m = /^\/v1\/groups\/([^/]+)\/posts\/([^/]+)(\/challenge|\/challenge-feedback)?$/.exec(url.pathname);
+    const m = /^\/v1\/groups\/([^/]+)\/posts\/([^/]+)(\/challenge|\/challenge-feedback|\/handoff-refresh)?$/.exec(url.pathname);
     if (!m || url.search || m[1] !== this.groupId) return json(404, { error: 'group_not_found' });
     if (m[2] !== this.postId) return json(404, { error: 'post_not_found' });
     if (req.method !== (m[3] ? 'POST' : 'GET')) return json(405, { error: 'method_not_allowed' });
+    if (m[3] === '/handoff-refresh' && this.refreshUnsupported) return json(404, { error: 'not_found' });
     if (!this.tokenValid || req.headers['X-Handoff-Token'] !== this.token || req.headers['X-Member-Secret'] !== undefined) {
       return json(403, { error: 'invalid_handoff_token' });
     }
+    if (this.tokenExpireAt !== null && Math.floor(this.now() / 1000) >= this.tokenExpireAt) {
+      return json(403, { error: 'invalid_handoff_token' });
+    }
     if (!m[3]) return json(200, this.post);
+    if (m[3] === '/handoff-refresh') {
+      const nowSec = Math.floor(this.now() / 1000);
+      const maxExp = this.maxExpireAt ?? (nowSec + 86400);
+      if (nowSec >= maxExp) return json(403, { error: 'invalid_handoff_token' });
+      const newExp = Math.min(nowSec + 1800, maxExp);
+      const newTok = `refreshed_${this.refreshes.length + 1}.0123456789abcdef`;
+      this.token = newTok;
+      if (this.tokenExpireAt !== null) this.tokenExpireAt = newExp;
+      this.refreshes.push({ at: nowSec, token: newTok, expireAt: newExp, maxExpireAt: maxExp });
+      return json(200, { handoff_token: newTok, expire_at: newExp, max_expire_at: maxExp });
+    }
     const body = JSON.parse(req.body);
     if (m[3] === '/challenge-feedback') {
       this.feedback.push(body.provider_ref);

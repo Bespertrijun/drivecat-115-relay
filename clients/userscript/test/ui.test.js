@@ -392,3 +392,48 @@ test('deep tree renders without recursion limits', async () => {
   assert.ok(rows.at(-1).textContent.includes('f.mkv'));
   assert.equal(rows.at(-1).attrs.style, `padding-left:${8 + 31 * 18}px`);
 });
+
+test('large manifest (5,005 files) virtualizes both select tree and progress list DOM', async () => {
+  const bigItems = Array.from({ length: 5005 }, (_, i) => ({
+    id: String(i + 1),
+    path: `Dir${String(i % 10).padStart(2, '0')}/f_${i}.mkv`,
+    size: 100,
+    sha1: sha1(`big-${i}`),
+    preid: '',
+  }));
+  const t = await setup({ manifest: { v: 1, title: '超大清单', created_at: 1, items: bigItems, empty_dirs: ['EmptyZ'] } });
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'select');
+  // P2-3：普通分享解密后不再在 s.meta 保留 encrypted_manifest 密文
+  assert.equal(t.app.s.meta.encrypted_manifest, undefined);
+  assert.match(t.app.summaryEl.textContent, /已选 5005 个文件.*1 个空目录/);
+  // 预览树 DOM 节点受虚拟滚动视口约束，不会挂载 5005 个节点
+  const treeRows = findAll(t.app.treeEl, (n) => n.className === 'row');
+  assert.ok(treeRows.length > 0 && treeRows.length < 100, `treeRows=${treeRows.length}`);
+  // 滚动预览树后仍然只挂载一个视口切片
+  t.app.treeEl.scrollTop = 26 * 2000;
+  t.app.treeEl.dispatch('scroll');
+  const treeRowsScrolled = findAll(t.app.treeEl, (n) => n.className === 'row');
+  assert.ok(treeRowsScrolled.length > 0 && treeRowsScrolled.length < 100);
+
+  // 点击开始导入后，进度列表也虚拟化（rowMap 和 .item DOM 均远小于 5005），且大清单与目录树已释放
+  button(t.app.footEl, '开始导入').click();
+  assert.equal(t.app.view, 'progress');
+  assert.equal(t.app.s.tree, null);
+  assert.equal(t.app.s.selection, null);
+  assert.equal(t.app.s.manifest, null);
+  assert.equal(t.app.s.meta.encrypted_manifest, undefined);
+  const progRowsInitial = findAll(t.app.progressListEl, (n) => n.className === 'item');
+  assert.ok(progRowsInitial.length > 0 && progRowsInitial.length < 100, `progRows=${progRowsInitial.length}`);
+  assert.equal(t.app.rowMap.size, progRowsInitial.length);
+  await until(() => t.app.s.job.state === 'done', 10000);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(t.app.s.job.counts().success, 5005);
+  assert.equal(t.app.s.job.dirsSuccessCount(), 1);
+  // 滚动进度列表，确认后面的完成条目正常渲染
+  t.app.progressListEl.scrollTop = 46 * 4000;
+  t.app.progressListEl.dispatch('scroll');
+  const progRowsScrolled = findAll(t.app.progressListEl, (n) => n.className === 'item');
+  assert.ok(progRowsScrolled.length > 0 && progRowsScrolled.length < 100);
+  assert.ok(progRowsScrolled.every((r) => findAll(r, (n) => n.className.startsWith('badge'))[0].textContent === '成功'));
+});

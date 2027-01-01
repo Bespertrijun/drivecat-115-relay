@@ -2,11 +2,11 @@
 // dc115.mjs; this file only touches the DOM. Manifest data is untrusted and
 // is only ever inserted with textContent (tree rendering: tree_view.mjs).
 import * as dc from './dc115.mjs';
-import { renderTree } from './tree_view.mjs';
+import { mountVirtualTree } from './tree_view.mjs';
 
 const $ = (id) => document.getElementById(id);
 
-const state = { shareId: '', keyB64u: '', rawK: null, meta: null, busy: false };
+const state = { shareId: '', keyB64u: '', rawK: null, meta: null, busy: false, treeCtrl: null };
 
 const API_ERRORS = {
   share_not_found: '分享不存在、已过期或已被撤销。',
@@ -204,7 +204,9 @@ async function copyLink() {
 }
 
 function toggleAll(open) {
-  for (const d of document.querySelectorAll('#tree details')) d.open = open;
+  if (!state.treeCtrl) return;
+  if (open) state.treeCtrl.expandAll();
+  else state.treeCtrl.collapseAll();
 }
 
 function render(manifest, body) {
@@ -224,9 +226,8 @@ function render(manifest, body) {
   $('pwd-note').hidden = !state.meta.has_pwd;
   show('share-card');
 
-  const ul = $('tree');
-  ul.replaceChildren(...renderTree(tree, manifest.items.length <= 300));
   show('tree-card');
+  state.treeCtrl = mountVirtualTree($('tree'), tree, manifest.items.length <= 300);
 }
 
 main().catch((e) => showError(`页面出错：${e && e.message ? e.message : e}`));

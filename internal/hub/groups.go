@@ -522,18 +522,31 @@ func (g *GroupHub) SetRole(gid, mid, role string) {
 	}
 }
 
-// DropPosts removes every seeding route of the given posts after they were
-// deleted or evicted, and marks them deleted (kept for MarkTTL) so a
-// group_register that read the post before the delete committed cannot
-// re-attach it (2.8). For a revision upgrade use BumpPost instead.
+// DropPosts removes every seeding route and issued provider_ref of the given
+// posts after they were deleted or evicted, and marks them deleted (kept for
+// MarkTTL) so a group_register that read the post before the delete committed
+// cannot re-attach it (2.8) and stale feedback cannot quarantine seeders.
+// For a revision upgrade use BumpPost instead.
 func (g *GroupHub) DropPosts(gid string, pids ...string) {
+	if len(pids) == 0 {
+		return
+	}
 	now := g.o.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	dropped := make(map[string]struct{}, len(pids))
 	for _, pid := range pids {
 		key := postKey{gid, pid}
 		g.postRevs[key] = postRev{rev: -1, at: now}
 		g.dropRouteLocked(key, 0)
+		dropped[pid] = struct{}{}
+	}
+	for ref, pr := range g.refs {
+		if pr.gid == gid {
+			if _, ok := dropped[pr.pid]; ok {
+				g.deleteRefLocked(ref, pr)
+			}
+		}
 	}
 }
 
@@ -1004,6 +1017,10 @@ func (g *GroupHub) Feedback(gid, pid, ref, reporter string) (badMember string, a
 	defer g.mu.Unlock()
 	pr := g.refs[ref]
 	if pr == nil || !now.Before(pr.expire) || pr.gid != gid || pr.pid != pid {
+		return "", false
+	}
+	if cur, ok := g.postRevs[postKey{gid, pid}]; ok && cur.rev < 0 {
+		g.deleteRefLocked(ref, pr)
 		return "", false
 	}
 	if pr.requester != "" && pr.requester != reporter {

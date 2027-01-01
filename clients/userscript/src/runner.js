@@ -40,11 +40,21 @@ const DEFAULTS = Object.freeze({
   intervalMs: 500,
   prepIntervalMs: 300, // 准备阶段每次建目录 / 列举后的间隔（防 115 频率限制）
   backoffsMs: [2000, 5000],
+  listRetryDelaysMs: [1000, 2000], // P1-R6：目录列举瞬时网络/5xx/429 错误的有界重试退避
   maxRounds: 3,
   maxSeeders: 3, // 群组：同一文件最多尝试几个不同保种者的应答
   verifyAttempts: 3,
   verifyIntervalMs: 1000,
+  handoffRefreshBeforeSec: 300, // 群组交接令牌到期前 5 分钟自动滑动续期
+  handoffRefreshIntervalSec: 1200, // 未知 expire_at 时按 20 分钟间隔自动续期（小于 30 分钟 TTL）
 });
+
+function isTransientListError(e) {
+  if (e instanceof Api115Error) {
+    return e.kind === 'network' || (e.kind === 'http' && (e.status === 429 || e.status >= 500));
+  }
+  return false;
+}
 
 class CancelledError extends Error {
   constructor() {
@@ -157,9 +167,67 @@ class ImportJob {
     this.accountId = null; // 第一次运行时登录的 115 user_id；之后每次运行 / 复核都必须一致
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
+    this._listingIdx = new Map(); // cid → { dirs: Map<name, id>, dirsTrim: Map<trimmed, id>, fileKeys: Set }
+    this._listErrors = new Map(); // cid → Error（单次任务内缓存确定性列举失败，避免同目录数万文件重复请求）
     this.relayBlocked = null; // 本次运行里 Relay 已拒绝鉴权：之后需要 challenge 的文件直接失败（值为提示文字）
-    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0, badSeeders: 0 };
+    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0, badSeeders: 0, handoffRefreshes: 0 };
     this._cancelWaiters = new Set();
+    this._counts = this._initCounts();
+    this._dirsSuccess = 0;
+    this._handoffRefreshUnsupported = false;
+    this._refreshPromise = null;
+    const nowSec = Math.floor(this.now() / 1000);
+    if (this.group) {
+      const exp = this.group.expireAt;
+      const receivedAt = this.group.receivedAt;
+      if (Number.isSafeInteger(exp) && exp > 0) {
+        // 精确已知服务端到期时间：不加 60s 下限钳制，临近过期（<5m）在 run() 启动时立即续期
+        this._handoffNextRefreshAt = exp - this.options.handoffRefreshBeforeSec;
+      } else if (Number.isSafeInteger(receivedAt) && receivedAt > 0) {
+        // 旧 Relay 未回传 handoff_expire_at：把勾选等待时长计入续期窗口（已等 >=5m 则启动立即续期）
+        this._handoffNextRefreshAt = nowSec - receivedAt >= 300
+          ? nowSec
+          : receivedAt + Math.min(900, this.options.handoffRefreshIntervalSec);
+      } else {
+        this._handoffNextRefreshAt = nowSec + this.options.handoffRefreshIntervalSec;
+      }
+    } else {
+      this._handoffNextRefreshAt = Infinity;
+    }
+  }
+
+  _initCounts() {
+    const c = { total: this.files.length, pending: 0, running: 0 };
+    for (const s of FINAL_STATUSES) c[s] = 0;
+    for (const f of this.files) c[f.status] = (c[f.status] || 0) + 1;
+    return c;
+  }
+
+  _recountAll() {
+    this._counts = this._initCounts();
+    let ok = 0;
+    for (const d of this.dirs) if (d.status === 'success') ok++;
+    this._dirsSuccess = ok;
+  }
+
+  _setFileStatus(f, status, message) {
+    const prev = f.status;
+    if (prev !== status) {
+      if (this._counts[prev] !== undefined) this._counts[prev]--;
+      this._counts[status] = (this._counts[status] || 0) + 1;
+      f.status = status;
+    }
+    if (message !== undefined) f.message = message;
+  }
+
+  _setDirStatus(d, status, message) {
+    const prev = d.status;
+    if (prev !== status) {
+      if (prev === 'success') this._dirsSuccess--;
+      if (status === 'success') this._dirsSuccess++;
+      d.status = status;
+    }
+    if (message !== undefined) d.message = message;
   }
 
   /** 状态的中文名（群组帖子里应答方叫「保种者」）。 */
@@ -175,19 +243,21 @@ class ImportJob {
     }
   }
 
-  /** 还没完成、可以「继续」或「重试」的条目数（文件 + 空目录）。 */
+  /** 已成功创建 / 已存在的空目录数量（O(1)）。 */
+  dirsSuccessCount() {
+    return this._dirsSuccess;
+  }
+
+  /** 还没完成、可以「继续」或「重试」的条目数（文件 + 空目录，O(1)）。 */
   unfinishedCount() {
+    const c = this._counts;
     let n = 0;
-    for (const e of this.files) if (UNFINISHED_STATUSES.has(e.status)) n++;
-    for (const d of this.dirs) if (d.status !== 'success') n++;
-    return n;
+    for (const s of UNFINISHED_STATUSES) n += c[s] || 0;
+    return n + (this.dirs.length - this._dirsSuccess);
   }
 
   counts() {
-    const c = { total: this.files.length, pending: 0, running: 0 };
-    for (const s of FINAL_STATUSES) c[s] = 0;
-    for (const f of this.files) c[f.status] = (c[f.status] || 0) + 1;
-    return c;
+    return { ...this._counts };
   }
 
   cancel() {
@@ -246,6 +316,41 @@ class ImportJob {
   }
 
   /**
+   * P0-R6：覆盖长间隔等待（最长 600000ms）与重试退避的续期等待：
+   * 若剩余等待跨过 _handoffNextRefreshAt，先在续期点唤醒刷新交接令牌，再继续睡完剩余时长。
+   */
+  async _waitWithHandoffRefresh(ms) {
+    if (!(ms > 0)) return;
+    let remaining = ms;
+    while (remaining > 0) {
+      this._checkCancel();
+      if (!this.group || !this.relay || this.relayBlocked || this._handoffRefreshUnsupported
+          || !Number.isFinite(this._handoffNextRefreshAt)) {
+        await this._wait(remaining);
+        return;
+      }
+      const untilRefreshMs = (this._handoffNextRefreshAt * 1000) - this.now();
+      if (untilRefreshMs <= 0) {
+        const prevNext = this._handoffNextRefreshAt;
+        await this._maybeRefreshHandoff();
+        if (!Number.isFinite(this._handoffNextRefreshAt)
+            || ((this._handoffNextRefreshAt * 1000) - this.now() <= 0 && this._handoffNextRefreshAt === prevNext)) {
+          await this._wait(remaining);
+          return;
+        }
+        continue;
+      }
+      if (remaining <= untilRefreshMs) {
+        await this._wait(remaining);
+        return;
+      }
+      await this._wait(untilRefreshMs);
+      remaining -= untilRefreshMs;
+      await this._maybeRefreshHandoff();
+    }
+  }
+
+  /**
    * @param {'resume'|'retry'} mode resume：处理 pending / auth_expired；retry：重试 failed / share_offline / auth_expired
    */
   async run(mode = 'resume') {
@@ -265,9 +370,12 @@ class ImportJob {
         d.message = '';
       }
     }
+    this._recountAll();
     // 每次运行都重新列举：暂停期间用户可能换了账号重新登录，或在 115 里删改了目录
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
+    this._listingIdx = new Map();
+    this._listErrors = new Map();
     this.relayBlocked = null;
     this.state = 'running';
     this.error = '';
@@ -278,14 +386,16 @@ class ImportJob {
       // 不用缓存的 user_id / userkey：暂停期间用户可能换了账号
       await this.api.ensureLogin({ force: true });
       this._checkAccount();
+      await this._maybeRefreshHandoff();
       await this._prepare();
       let first = true;
       for (const f of this.files) {
         if (f.status !== 'pending') continue;
         this._checkCancel();
         this._checkAccount();
-        if (!first && this.options.intervalMs > 0) await this._wait(this.options.intervalMs);
+        if (!first && this.options.intervalMs > 0) await this._waitWithHandoffRefresh(this.options.intervalMs);
         first = false;
+        await this._maybeRefreshHandoff();
         this.current = f;
         await this._uploadOne(f);
         this.current = null;
@@ -294,30 +404,18 @@ class ImportJob {
     } catch (e) {
       const f = this.current;
       if (e instanceof CancelledError) {
-        if (f) {
-          f.status = 'pending';
-          f.message = '已取消';
-        }
+        if (f) this._setFileStatus(f, 'pending', '已取消');
         this.state = 'cancelled';
       } else if (e instanceof AuthExpiredError) {
-        if (f) {
-          f.status = 'auth_expired';
-          f.message = e.message;
-        }
+        if (f) this._setFileStatus(f, 'auth_expired', e.message);
         this.state = 'paused';
         this.error = e.message;
       } else if (e instanceof AccountChangedError) {
-        if (f) {
-          f.status = 'pending';
-          f.message = '115 账号已切换，未处理';
-        }
+        if (f) this._setFileStatus(f, 'pending', '115 账号已切换，未处理');
         this.state = 'error';
         this.error = e.message;
       } else {
-        if (f) {
-          f.status = 'failed';
-          f.message = errMessage(e);
-        }
+        if (f) this._setFileStatus(f, 'failed', errMessage(e));
         this.state = 'error';
         this.error = errMessage(e);
       }
@@ -328,17 +426,117 @@ class ImportJob {
     }
   }
 
+  // ── 群组交接令牌滑动续期（GROUPS_PROTOCOL.md §8.1） ─────────────────────
+
+  async _maybeRefreshHandoff() {
+    if (!this.group || !this.relay || this.relayBlocked || this._handoffRefreshUnsupported) return;
+    if (typeof this.relay.groupRefreshHandoff !== 'function') return;
+    const nowSec = Math.floor(this.now() / 1000);
+    if (nowSec < this._handoffNextRefreshAt) return;
+    if (this._refreshPromise) {
+      await this._refreshPromise;
+      return;
+    }
+    const { groupId, postId, handoffToken } = this.group;
+    this._refreshPromise = (async () => {
+      try {
+        const res = await this.relay.groupRefreshHandoff(groupId, postId, handoffToken);
+        this.group.handoffToken = res.handoffToken;
+        this.group.expireAt = res.expireAt;
+        this.stats.handoffRefreshes++;
+        if (res.maxExpireAt && res.expireAt >= res.maxExpireAt) {
+          this._handoffNextRefreshAt = Infinity;
+        } else {
+          this._handoffNextRefreshAt = Math.max(nowSec + 60, res.expireAt - this.options.handoffRefreshBeforeSec);
+        }
+      } catch (e) {
+        if (!(e instanceof RelayError)) throw e;
+        if ((e.status === 404 && (e.code === 'not_found' || e.code === 'http_404')) || e.status === 405) {
+          // 旧版 Relay 或反代尚未支持 handoff-refresh（含非 JSON 404），回退到原令牌，不中断当前任务
+          this._handoffRefreshUnsupported = true;
+          this._handoffNextRefreshAt = Infinity;
+        } else if (GROUP_BLOCKING_CODES.has(e.code)) {
+          this.relayBlocked = describeRelayError(e);
+        } else {
+          // 临时网络或限流抖动：60 秒后再试，避免每个文件都打一次续期
+          this._handoffNextRefreshAt = nowSec + 60;
+        }
+      } finally {
+        this._refreshPromise = null;
+      }
+    })();
+    await this._refreshPromise;
+  }
+
   // ── 目录与去重 ─────────────────────────────────────────────────────────
 
-  async _listCached(cid) {
-    if (!this.listings.has(cid)) {
-      try {
-        this.listings.set(cid, await this.api.listDir(cid));
-      } finally {
-        await this._pace();
+  _indexListing(cid, entries) {
+    const dirs = new Map();
+    const dirsTrim = new Map();
+    const fileKeys = new Set();
+    for (const e of entries) {
+      if (e.isDir) {
+        if (!dirs.has(e.name)) dirs.set(e.name, e.id);
+        const trimmed = e.name.trim();
+        if (!dirsTrim.has(trimmed)) dirsTrim.set(trimmed, e.id);
+      } else if (e.sha1) {
+        fileKeys.add(`${e.name}\0${e.sha1}`);
       }
     }
-    return this.listings.get(cid);
+    const idx = { dirs, dirsTrim, fileKeys };
+    this._listingIdx.set(cid, idx);
+    return idx;
+  }
+
+  _recordListingEntry(cid, entry) {
+    const list = this.listings.get(cid);
+    if (list) list.push(entry);
+    const idx = this._listingIdx.get(cid);
+    if (!idx) return;
+    if (entry.isDir) {
+      if (!idx.dirs.has(entry.name)) idx.dirs.set(entry.name, entry.id);
+      const trimmed = entry.name.trim();
+      if (!idx.dirsTrim.has(trimmed)) idx.dirsTrim.set(trimmed, entry.id);
+    } else if (entry.sha1) {
+      idx.fileKeys.add(`${entry.name}\0${entry.sha1}`);
+    }
+  }
+
+  async _listCached(cid) {
+    if (this.listings.has(cid)) return this.listings.get(cid);
+    if (this._listErrors.has(cid)) throw this._listErrors.get(cid);
+    const retryDelays = Array.isArray(this.options.listRetryDelaysMs) ? this.options.listRetryDelaysMs : [];
+    let attempt = 0;
+    try {
+      for (;;) {
+        this._checkCancel();
+        try {
+          const entries = await this.api.listDir(cid, {
+            onPage: async () => {
+              this._checkCancel();
+              await this._maybeRefreshHandoff();
+            },
+          });
+          await this._maybeRefreshHandoff();
+          this.listings.set(cid, entries);
+          this._indexListing(cid, entries);
+          return entries;
+        } catch (e) {
+          if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
+          // P1-R6：瞬时网络/5xx/429 错误先按目录做有界重试，全部耗尽后再缓存失败，避免单次网络波动拖垮整目录
+          if (isTransientListError(e) && attempt < retryDelays.length) {
+            const delay = retryDelays[attempt++];
+            if (delay > 0) await this._waitWithHandoffRefresh(delay);
+            continue;
+          }
+          await this._recheck();
+          this._listErrors.set(cid, e);
+          throw e;
+        }
+      }
+    } finally {
+      await this._pace();
+    }
   }
 
   /**
@@ -346,13 +544,16 @@ class ImportJob {
    *   名字找——115 可能规整了目录名（如去掉结尾空格），否则重跑时会一直「已存在却找不到」。
    */
   async _findDir(parentCid, name, loose = false) {
-    const entries = await this._listCached(parentCid);
-    let hit = entries.find((e) => e.isDir && e.name === name);
-    if (!hit && loose) {
-      const trimmed = name.trim();
-      hit = entries.find((e) => e.isDir && e.name.trim() === trimmed);
+    await this._listCached(parentCid);
+    const idx = this._listingIdx.get(parentCid);
+    if (!idx) return null;
+    const exact = idx.dirs.get(name);
+    if (exact !== undefined) return exact;
+    if (loose) {
+      const trimmed = idx.dirsTrim.get(name.trim());
+      if (trimmed !== undefined) return trimmed;
     }
-    return hit ? hit.id : null;
+    return null;
   }
 
   /** DriveCat ensure_115_folder：先查后建；115 拒绝（多为 20004 同名已存在）再按列举找回。 */
@@ -375,13 +576,15 @@ class ImportJob {
     if (res.id) {
       this.dirIds.set(path, res.id);
       this.listings.set(res.id, []);
-      this.listings.get(parentCid).push({ id: res.id, name, isDir: true, size: 0, sha1: null });
+      this._indexListing(res.id, []);
+      this._recordListingEntry(parentCid, { id: res.id, name, isDir: true, size: 0, sha1: null });
       this.stats.dirsCreated++;
       return { id: res.id, created: true };
     }
     for (let attempt = 0; attempt < this.options.verifyAttempts; attempt++) {
       if (attempt) await this._wait(this.options.verifyIntervalMs);
       this.listings.delete(parentCid);
+      this._listingIdx.delete(parentCid);
       const again = await this._findDir(parentCid, name, true);
       if (again) {
         this.dirIds.set(path, again);
@@ -412,6 +615,7 @@ class ImportJob {
     const createdDirs = new Set();
     for (const path of sorted) {
       this._checkCancel();
+      await this._maybeRefreshHandoff();
       const parent = parentOf(path);
       if (failedDirs.has(parent)) {
         failedDirs.set(path, failedDirs.get(parent));
@@ -422,46 +626,43 @@ class ImportJob {
         if (created) createdDirs.add(path);
       } catch (e) {
         if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
-        await this._recheck();
+        if (!this._listErrors.has(this.dirIds.get(parent))) await this._recheck();
         failedDirs.set(path, `创建目录失败：${errMessage(e)}`);
       }
     }
 
     for (const d of pendingDirs) {
       if (failedDirs.has(d.path)) {
-        d.status = 'failed';
-        d.message = failedDirs.get(d.path);
+        this._setDirStatus(d, 'failed', failedDirs.get(d.path));
       } else {
-        d.status = 'success';
-        d.message = createdDirs.has(d.path) ? '已创建' : '已存在';
+        this._setDirStatus(d, 'success', createdDirs.has(d.path) ? '已创建' : '已存在');
       }
       this.emit(d);
     }
 
     for (const f of pendingFiles) {
       this._checkCancel();
+      await this._maybeRefreshHandoff();
       const parent = parentOf(f.path);
       if (failedDirs.has(parent)) {
-        f.status = 'failed';
-        f.message = failedDirs.get(parent);
+        this._setFileStatus(f, 'failed', failedDirs.get(parent));
         this.emit(f);
         continue;
       }
-      let entries;
+      const parentCid = this.dirIds.get(parent);
       try {
-        entries = await this._listCached(this.dirIds.get(parent));
+        await this._listCached(parentCid);
       } catch (e) {
         if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
-        await this._recheck();
-        f.status = 'failed';
-        f.message = `列举目标目录失败：${errMessage(e)}`;
+        if (!this._listErrors.has(parentCid)) await this._recheck();
+        this._setFileStatus(f, 'failed', `列举目标目录失败：${errMessage(e)}`);
         this.emit(f);
         continue;
       }
       const name = baseName(f.path);
-      if (entries.some((e) => !e.isDir && e.name === name && e.sha1 === f.item.sha1)) {
-        f.status = 'skipped';
-        f.message = '目标目录已有同名且 SHA1 相同的文件';
+      const idx = this._listingIdx.get(parentCid);
+      if (idx && idx.fileKeys.has(`${name}\0${f.item.sha1}`)) {
+        this._setFileStatus(f, 'skipped', '目标目录已有同名且 SHA1 相同的文件');
         this.emit(f);
       }
     }
@@ -470,8 +671,7 @@ class ImportJob {
   // ── 单文件秒传 ─────────────────────────────────────────────────────────
 
   async _uploadOne(f) {
-    f.status = 'running';
-    f.message = '';
+    this._setFileStatus(f, 'running', '');
     this.emit(f);
     const backoffs = this.options.backoffsMs;
     let retries = 0;
@@ -496,15 +696,14 @@ class ImportJob {
             : `已尝试 ${avoid.length} 个不同保种者，115 仍返回失败（最后一次：${outcome.message}）`;
         }
         if (why) {
-          f.status = 'failed';
-          f.message = why;
+          this._setFileStatus(f, 'failed', why);
           this.emit(f);
           return;
         }
         f.message = `${rejected}，换一个保种者重新秒传（${avoid.length}/${this.options.maxSeeders}）`;
         this.emit(f);
         // 从头重新握手（拿新的 sign_key）前歇一下，别连续轰炸 115
-        if (this.options.intervalMs > 0) await this._wait(this.options.intervalMs);
+        if (this.options.intervalMs > 0) await this._waitWithHandoffRefresh(this.options.intervalMs);
         continue;
       }
       if (outcome.retry) {
@@ -512,18 +711,15 @@ class ImportJob {
           const ms = backoffs[retries++];
           f.message = `${outcome.message}，${ms / 1000}s 后重试（${retries}/${backoffs.length}）`;
           this.emit(f);
-          await this._wait(ms);
+          await this._waitWithHandoffRefresh(ms);
           continue;
         }
-        f.status = 'failed';
-        f.message = `${outcome.message}，已重试 ${backoffs.length} 次`;
+        this._setFileStatus(f, 'failed', `${outcome.message}，已重试 ${backoffs.length} 次`);
       } else {
-        f.status = outcome.status;
-        f.message = outcome.message || '';
+        this._setFileStatus(f, outcome.status, outcome.message || '');
         if (outcome.status === 'success') {
           const cid = this.dirIds.get(parentOf(f.path));
-          const listing = this.listings.get(cid);
-          if (listing) listing.push({ id: '', name: baseName(f.path), isDir: false, size: f.item.size, sha1: f.item.sha1 });
+          this._recordListingEntry(cid, { id: '', name: baseName(f.path), isDir: false, size: f.item.size, sha1: f.item.sha1 });
         }
       }
       this.emit(f);
@@ -619,6 +815,10 @@ class ImportJob {
       return { status: 'failed', message: `115 要求校验区间 ${start}-${end}，旧格式链接没有分享方可以应答` };
     }
     if (this.relayBlocked) return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
+    if (this.group) {
+      await this._maybeRefreshHandoff();
+      if (this.relayBlocked) return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
+    }
     const ts = Math.floor(this.now() / 1000);
     try {
       if (this.group) {
@@ -666,6 +866,6 @@ class ImportJob {
 }
 
 module.exports = {
-  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, GROUP_STATUS_LABELS, DEFAULTS,
-  parentOf, baseName, ancestors, isCheckValueRejection,
+  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, GROUP_STATUS_LABELS,
+  GROUP_BLOCKING_CODES, DEFAULTS, parentOf, baseName, ancestors, isCheckValueRejection,
 };

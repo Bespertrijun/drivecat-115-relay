@@ -12,7 +12,7 @@ const MAX_PAYLOAD = 2097152; // §3.2：解码后的封包 ≤ 2 MiB，且 > 29 
 const MIN_PAYLOAD = 1 + 12 + 16;
 const MAX_JSON_BYTES = 16 * 1024 * 1024; // §3.2：解压后 ≤ 16 MiB，边解压边限长（防 gzip 炸弹）
 // §3.1 上限（与 testdata/gen_vectors.py 一致），长度按 Unicode 码点计
-const MAX_ITEMS = 5000;
+const MAX_ITEMS = 100000;
 const MAX_EMPTY_DIRS = 5000;
 const MAX_PATH_SEGMENTS = 32;
 const MAX_SEGMENT_CHARS = 255;

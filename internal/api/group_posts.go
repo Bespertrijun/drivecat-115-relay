@@ -23,6 +23,7 @@ func (g *groupAPI) registerPostRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/groups/{gid}/posts/{pid}/report-invalid", routes(on(http.MethodPost, g.handleReport(true)),
 		on(http.MethodDelete, g.handleReport(false))))
 	mux.HandleFunc("/v1/groups/{gid}/posts/{pid}/handoff-token", routes(on(http.MethodPost, g.handleHandoffToken)))
+	mux.HandleFunc("/v1/groups/{gid}/posts/{pid}/handoff-refresh", routes(on(http.MethodPost, g.handleHandoffRefresh)))
 	mux.HandleFunc("/v1/groups/{gid}/posts/{pid}/challenge", routes(on(http.MethodPost, g.handleGroupChallenge)))
 	mux.HandleFunc("/v1/groups/{gid}/posts/{pid}/challenge-feedback", routes(on(http.MethodPost, g.handleFeedback)))
 	mux.HandleFunc("/v1/groups/{gid}/events", routes(on(http.MethodGet, g.handleListEvents)))
@@ -35,19 +36,21 @@ func (g *groupAPI) registerPostRoutes(mux *http.ServeMux) {
 // ---- views and helpers ----
 
 type postView struct {
-	PostID            string `json:"post_id"`
-	Seq               int64  `json:"seq"`
-	AuthorMemberID    string `json:"author_member_id"`
-	Revision          int64  `json:"revision"`
-	ChangeVer         int64  `json:"change_ver"`
-	EncryptedCard     string `json:"encrypted_card"`
-	ManifestSize      int    `json:"manifest_size"`
-	InvalidReports    int    `json:"invalid_reports"`
-	MyReport          bool   `json:"my_report"`
-	CreatedAt         int64  `json:"created_at"`
-	UpdatedAt         int64  `json:"updated_at"`
-	EncryptedManifest string `json:"encrypted_manifest,omitempty"`
-	OnlineSeeders     *int   `json:"online_seeders,omitempty"`
+	PostID             string `json:"post_id"`
+	Seq                int64  `json:"seq"`
+	AuthorMemberID     string `json:"author_member_id"`
+	Revision           int64  `json:"revision"`
+	ChangeVer          int64  `json:"change_ver"`
+	EncryptedCard      string `json:"encrypted_card"`
+	ManifestSize       int    `json:"manifest_size"`
+	InvalidReports     int    `json:"invalid_reports"`
+	MyReport           bool   `json:"my_report"`
+	CreatedAt          int64  `json:"created_at"`
+	UpdatedAt          int64  `json:"updated_at"`
+	EncryptedManifest  string `json:"encrypted_manifest,omitempty"`
+	OnlineSeeders      *int   `json:"online_seeders,omitempty"`
+	HandoffExpireAt    int64  `json:"handoff_expire_at,omitempty"`
+	HandoffMaxExpireAt int64  `json:"handoff_max_expire_at,omitempty"`
 }
 
 func viewPost(p *store.Post) postView {
@@ -208,6 +211,10 @@ func (g *groupAPI) handleGetPost(w http.ResponseWriter, r *http.Request) {
 	v.EncryptedManifest = b64(p.EncryptedManifest)
 	n := g.gh.Seeders(c.group.ID, pid)
 	v.OnlineSeeders = &n
+	if c.handoffExp > 0 {
+		v.HandoffExpireAt = c.handoffExp
+		v.HandoffMaxExpireAt = c.handoffMaxExp
+	}
 	extendWrite(w, 60*time.Second)
 	writeJSON(w, http.StatusOK, v)
 }
@@ -307,10 +314,74 @@ func (g *groupAPI) handleHandoffToken(w http.ResponseWriter, r *http.Request) {
 	if _, err := g.s.store.GetPost(r.Context(), gid, pid, c.member.ID, false); g.storeErr(w, err, gid) {
 		return
 	}
-	exp := g.unix() + handoffTTL
-	tok := g.signHandoff(gid, pid, c.member.ID, exp)
+	now := g.unix()
+	exp := now + handoffTTL
+	maxExp := now + handoffMaxTTL
+	tok := g.signHandoff(gid, pid, c.member.ID, exp, maxExp)
 	g.s.log.Info("handoff token issued", "group_id", gid, "post_id", pid, "member_id", c.member.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"handoff_token": tok, "expire_at": exp})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"handoff_token": tok,
+		"expire_at":     exp,
+		"max_expire_at": maxExp,
+	})
+}
+
+// handleHandoffRefresh performs stateless sliding renewal of an active
+// X-Handoff-Token (GROUPS_PROTOCOL.md §8.1): extends exp by handoffTTL up to
+// the token's immutable max_exp ceiling after confirming the member is still
+// active and the post still exists.
+func (g *groupAPI) handleHandoffRefresh(w http.ResponseWriter, r *http.Request) {
+	pid, ok := pathPost(w, r)
+	if !ok {
+		return
+	}
+	grp, ok := g.loadGroup(w, r)
+	if !ok || g.lockedOut(w, r, grp.ID) {
+		return
+	}
+	tok := r.Header.Get("X-Handoff-Token")
+	if tok == "" {
+		g.authFailed(w, r, grp.ID, errInvalidHandoff)
+		return
+	}
+	now := g.unix()
+	mid, _, maxExp, authentic, valid := g.verifyHandoff(tok, grp.ID, pid, now)
+	if !authentic {
+		g.authFailed(w, r, grp.ID, errInvalidHandoff)
+		return
+	}
+	var m *store.Member
+	if valid {
+		var err error
+		m, err = g.s.store.GetMember(r.Context(), grp.ID, mid)
+		if err != nil && !errors.Is(err, store.ErrMemberNotFound) {
+			g.storeErr(w, err, grp.ID)
+			return
+		}
+	}
+	if m == nil || m.Status != store.StatusActive {
+		writeError(w, http.StatusForbidden, errInvalidHandoff, "")
+		return
+	}
+	if allowed, retry := g.cmdLimit.Allow("handoff|" + limitKey(grp.ID, m.ID)); !allowed {
+		writeRetry(w, retry, errRateLimited, "too many handoff token refreshes")
+		return
+	}
+	if _, err := g.s.store.GetPost(r.Context(), grp.ID, pid, m.ID, false); g.storeErr(w, err, grp.ID) {
+		return
+	}
+	g.touch(r.Context(), m)
+	newExp := now + handoffTTL
+	if newExp > maxExp {
+		newExp = maxExp
+	}
+	newTok := g.signHandoff(grp.ID, pid, m.ID, newExp, maxExp)
+	g.s.log.Info("handoff token refreshed", "group_id", grp.ID, "post_id", pid, "member_id", m.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"handoff_token": newTok,
+		"expire_at":     newExp,
+		"max_expire_at": maxExp,
+	})
 }
 
 // ---- §9.6 group challenge ----
@@ -444,6 +515,14 @@ func (g *groupAPI) handleFeedback(w http.ResponseWriter, r *http.Request) {
 	gid := c.group.ID
 	if allowed, retry := g.challengeLimit.Allow(limitKey(gid, c.member.ID)); !allowed {
 		writeRetry(w, retry, errRateLimited, "too many challenges from this member")
+		return
+	}
+	if _, err := g.s.store.GetPost(r.Context(), gid, pid, c.member.ID, false); err != nil {
+		if errors.Is(err, store.ErrPostNotFound) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		g.storeErr(w, err, gid)
 		return
 	}
 	bad, alert := g.gh.Feedback(gid, pid, *req.ProviderRef, c.member.ID)

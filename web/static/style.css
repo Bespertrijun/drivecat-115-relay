@@ -112,25 +112,35 @@ button.link { border: none; padding: 2px 6px; color: var(--accent); }
 .tree-head h2 { margin: 0; }
 .tree, .tree ul { list-style: none; margin: 0; padding: 0; }
 .tree { margin-top: 10px; }
-.tree ul { padding-left: 18px; border-left: 1px dashed var(--border); margin-left: 6px; }
-.tree li { margin: 0; }
-.tree summary, .tree li.file, .tree li.dir.empty {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 3px 4px;
-  border-radius: 4px;
+.tree.vtree {
+  position: relative;
+  max-height: 62vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px;
 }
-.tree summary { cursor: pointer; list-style: none; }
-.tree summary::-webkit-details-marker { display: none; }
-.tree summary::before { content: "\25B8"; color: var(--muted); width: 1em; flex: none; }
-.tree details[open] > summary::before { content: "\25BE"; }
-.tree li.dir.empty::before { content: "\25B9"; color: var(--muted); width: 1em; flex: none; }
-.tree li.dir.empty .name { font-weight: 600; }
-.tree li.file::before { content: "\00B7"; color: var(--muted); width: 1em; flex: none; text-align: center; }
-.tree summary:hover, .tree li.file:hover, .tree li.dir.empty:hover { background: var(--bg); }
-.tree .name { flex: 1; min-width: 0; word-break: break-all; }
-.tree li.dir > details > summary .name { font-weight: 600; }
+.tree .vtree-spacer { position: relative; margin: 0; padding: 0; }
+.tree .vtree-rows { position: absolute; top: 0; left: 0; right: 0; }
+.tree .vtree-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  line-height: 30px;
+  padding-right: 8px;
+  border-radius: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.tree .vtree-row.dir:not(.empty) { cursor: pointer; user-select: none; }
+.tree .vtree-row.dir:not(.empty)::before { content: "\25B8"; color: var(--muted); width: 1em; flex: none; text-align: center; }
+.tree .vtree-row.dir.open::before { content: "\25BE"; }
+.tree .vtree-row.dir.empty::before { content: "\25B9"; color: var(--muted); width: 1em; flex: none; text-align: center; }
+.tree .vtree-row.file::before { content: "\00B7"; color: var(--muted); width: 1em; flex: none; text-align: center; }
+.tree .vtree-row:hover { background: var(--bg); }
+.tree .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree .vtree-row.dir .name { font-weight: 600; }
 .tree .meta { flex: none; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 
 .foot { color: var(--muted); font-size: 12px; text-align: center; margin-top: 24px; }

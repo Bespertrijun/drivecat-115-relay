@@ -23,7 +23,7 @@ AAD = b"dc115-manifest-v1"
 ASCII_WS = "\t\n\v\f\r "          # 提取码只去掉两端的这 6 个 ASCII 空白
 MAX_SAFE_INT = 2 ** 53 - 1
 MAX_PLAIN_BYTES = 16 * 1024 * 1024       # 解压后 JSON 上限（§3.2）
-MAX_ITEMS = 5000
+MAX_ITEMS = 100_000
 MAX_EMPTY_DIRS = 5000
 MAX_PATH_SEGMENTS = 32
 MAX_SEGMENT_CHARS = 255
@@ -612,9 +612,12 @@ def decode_handoff(text) -> dict:
             "post_enc_key_hex": ek.hex(), "post_mac_key_hex": mk.hex()}
 
 
-def handoff_token(hmac_key: bytes, gid, pid, mid, exp: int):
+def handoff_token(hmac_key: bytes, gid, pid, mid, exp: int, max_exp=None):
     """§8.1（Relay 内部格式）：返回 (payload_json, token)。"""
-    payload = json.dumps({"g": gid, "p": pid, "m": mid, "exp": exp}, separators=(",", ":")).encode()
+    body = {"g": gid, "p": pid, "m": mid, "exp": exp}
+    if max_exp is not None:
+        body["max_exp"] = max_exp
+    payload = json.dumps(body, separators=(",", ":")).encode()
     return payload.decode(), b64u_encode(payload) + "." + hmac.new(hmac_key, payload, hashlib.sha256).hexdigest()
 
 
@@ -887,10 +890,17 @@ def group_main() -> None:
         out["ranges_decode"].append({"input": text, "expected": expected})
 
     hkey = bytes(range(32))
-    for gid, pid, mid, exp in ((GID, PID, MID, 1733501800), (GID, PID2, OWNER, 1700000000)):
-        payload, tok = handoff_token(hkey, gid, pid, mid, exp)
-        out["handoff_token"].append({"hmac_key_hex": hkey.hex(), "group_id": gid, "post_id": pid,
-                                     "member_id": mid, "exp": exp, "payload_json": payload, "token": tok})
+    for gid, pid, mid, exp, max_exp in (
+        (GID, PID, MID, 1733501800, None),
+        (GID, PID2, OWNER, 1700000000, None),
+        (GID, PID, MID, 1733501800, 1733586400),
+    ):
+        payload, tok = handoff_token(hkey, gid, pid, mid, exp, max_exp=max_exp)
+        entry = {"hmac_key_hex": hkey.hex(), "group_id": gid, "post_id": pid,
+                 "member_id": mid, "exp": exp, "payload_json": payload, "token": tok}
+        if max_exp is not None:
+            entry["max_exp"] = max_exp
+        out["handoff_token"].append(entry)
     tok = out["handoff_token"][0]["token"]
     relay = "https://relay.example.com"
     enc = encode_handoff(relay, GID, PID, tok, pk["enc"], pk["mac"])
@@ -954,7 +964,10 @@ def group_main() -> None:
         ("tag_case_distinct", lambda o: o.update(tags=["a", "A"])), ("tag_padded", lambda o: o.update(tags=[" a"])),
         ("tag_fullwidth_space_ok", lambda o: o.update(tags=["\u3000a"])), ("tag_33", lambda o: o.update(tags=["x" * 33])),
         ("tag_number", lambda o: o.update(tags=[1])), ("file_count_0", lambda o: o.update(file_count=0)),
-        ("file_count_5001", lambda o: o.update(file_count=5001)), ("total_size_negative", lambda o: o.update(total_size=-1)),
+        ("file_count_5001", lambda o: o.update(file_count=5001)),
+        ("file_count_100000", lambda o: o.update(file_count=100000)),
+        ("file_count_100001", lambda o: o.update(file_count=100001)),
+        ("total_size_negative", lambda o: o.update(total_size=-1)),
         ("total_size_float", lambda o: o.update(total_size=1.5)), ("is_series_int", lambda o: o.update(is_series=1)),
         ("change_summary_501", lambda o: o.update(change_summary="x" * 501)),
         ("created_after_updated", lambda o: o.update(created_at=o["updated_at"] + 1)),

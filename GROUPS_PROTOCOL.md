@@ -203,7 +203,7 @@ sealed = b64std(0x01 || nonce(12) || AES-256-GCM(key, nonce, gzip(json_utf8), aa
 | `title` | 1~200 个字符 |
 | `description` | ≤ 4000 个字符 |
 | `tags` | 数组，≤ 16 项；每项 1~32 个字符、不含 `,`、**两端不得有 ASCII 空白**（发送方先去空白再填，接收方不做规范化）、互不重复（区分大小写） |
-| `file_count` | 整数，1~5000，必须等于同版本清单的 `items` 数 |
+| `file_count` | 整数，1~100000，必须等于同版本清单的 `items` 数 |
 | `total_size` | 整数，0~2^53−1，必须等于同版本清单 `items[].size` 之和 |
 | `is_series` | 布尔 |
 | `change_summary` | ≤ 500 个字符（首版通常为空串） |
@@ -303,22 +303,31 @@ mac = hex_lower(HMAC-SHA256(post_mac_key(group_id, post_id), msg))
 - `handoff_json` 为紧凑 JSON，键按上面的顺序；`r` 必须是规范化的 Relay origin（§2.1）；`ek` / `mk`
   各为 43 字符，能解码为恰好 32 字节；`t` 只能由 `[A-Za-z0-9_.-]` 组成，长度 ≤ 512。
 - 油猴脚本在 `document-start` 读取并立刻擦除 `#dc115g=`。执行前必须让用户确认 Relay 主机名。
-- 油猴脚本请求单帖接口时带 `X-Handoff-Token`，**只能**访问这三个接口：
-  `GET /v1/groups/{gid}/posts/{pid}`、`POST …/posts/{pid}/challenge`、`POST …/posts/{pid}/challenge-feedback`。
+- 油猴脚本请求单帖接口时带 `X-Handoff-Token`，**只能**访问这四个接口：
+  `GET /v1/groups/{gid}/posts/{pid}`、`POST …/posts/{pid}/challenge`、`POST …/posts/{pid}/challenge-feedback`、
+  `POST …/posts/{pid}/handoff-refresh`。
 
 ### 8.1 `handoff_token`（Relay 内部格式，客户端视为不透明字符串）
 
 ```text
-payload = compact_json({"g": gid, "p": pid, "m": mid, "exp": now + 1800})   # 键按此顺序
+payload = compact_json({"g": gid, "p": pid, "m": mid, "exp": now + 1800, "max_exp": now + 86400})   # 键按此顺序；旧令牌可省略 max_exp
 token   = b64u(payload) + "." + hex_lower(HMAC-SHA256(handoff_hmac_key, payload))
 ```
 
-校验顺序：格式 → HMAC（常数时间）→ `exp > now` → 路径中的 `gid` / `pid` 与令牌一致 → 查询
-`group_members`，确认 `m` 仍为 `active`（被踢或退群后令牌立即失效）。任何一步失败都返回
-`403 invalid_handoff_token`，不区分原因。challenge 限流按令牌中的 `m` 记到该成员名下。
+校验顺序：格式 → HMAC（常数时间）→ `exp > now` 且 `max_exp > now` 且 `exp <= max_exp`（旧令牌缺 `max_exp` 时按
+`max_exp = exp`）→ 路径中的 `gid` / `pid` 与令牌一致 → 查询 `group_members`，确认 `m` 仍为 `active`（被踢或退群后
+令牌立即失效）。任何一步失败都返回 `403 invalid_handoff_token`，不区分原因。challenge 限流按令牌中的 `m` 记到该成员名下。
+
+**无状态滑动续期**：单次令牌有效期仍为 30 分钟（`exp = now + 1800`），但携带不可变的 24 小时总上限 `max_exp`。
+油猴带 `X-Handoff-Token` 调用 `GET /v1/groups/{gid}/posts/{pid}` 时，响应会附带当前令牌的服务端到期时间
+`handoff_expire_at` 与 `handoff_max_expire_at`（可选字段，供精确安排首次续期）。在运行大型导入任务期间，
+油猴可在令牌过期前调用 `POST /v1/groups/{gid}/posts/{pid}/handoff-refresh`（带 `X-Handoff-Token`），Relay 复核
+令牌未过期、成员仍为 `active`、帖子仍存在并刷新 `last_seen_at` 后，签发新令牌（保持同一个 `max_exp`，
+`exp = min(now + 1800, max_exp)`）。被踢、退群、删帖或达到 `max_exp` 后立即失效且不可再续期；删帖时同时清除
+该帖已签发的 `provider_ref`，旧反馈引用不再触发隔离或举报计数。
 
 `handoff_hmac_key` 取环境变量 `GROUP_TOKEN_SECRET`（hex，≥ 32 字节）；未配置时，Relay 首次启动生成 32 字节
-随机密钥并存入 `relay_meta`，所以重启后 30 分钟内签发的令牌仍然有效。
+随机密钥并存入 `relay_meta`，所以重启后签发的令牌在有效期内仍然有效。
 
 ---
 
@@ -352,7 +361,7 @@ token   = b64u(payload) + "." + hex_lower(HMAC-SHA256(handoff_hmac_key, payload)
 | `active` | 通过；`owner` 专属接口对普通成员返回 `403 owner_only` |
 
 - 每次成功鉴权刷新 `last_seen_at`（最多每 60 秒写一次库）。
-- **单帖令牌**：§8 列出的三个接口也接受 `X-Handoff-Token`，其他接口一律不接受。
+- **单帖令牌**：§8 列出的四个接口也接受 `X-Handoff-Token`，其他接口一律不接受。
 
 ### 9.1 群
 
@@ -505,7 +514,9 @@ token   = b64u(payload) + "." + hex_lower(HMAC-SHA256(handoff_hmac_key, payload)
 **`POST` / `DELETE …/posts/{pid}/report-invalid`**（`active` 成员）：登记或撤销「115 已和谐（`unavailable`）」
 反馈，可重复调用，返回 `204`。`invalid_reports` 只统计当前 `revision` 的反馈。
 
-**`POST …/posts/{pid}/handoff-token`**（`active` 成员）：`200 {"handoff_token", "expire_at"}`（§8.1）。
+**`POST …/posts/{pid}/handoff-token`**（`active` 成员）：`200 {"handoff_token", "expire_at", "max_expire_at"}`（§8.1）。
+
+**`POST …/posts/{pid}/handoff-refresh`**（仅 `X-Handoff-Token`）：校验未过期令牌、成员仍 `active` 且帖子仍存在，按同一 `max_exp` 滑动续期 30 分钟，返回 `200 {"handoff_token", "expire_at", "max_expire_at"}`（§8.1）。每 `(gid, member)` 每分钟最多 30 次（超限返回 `429 rate_limited`）。
 
 ### 9.6 群 Challenge
 

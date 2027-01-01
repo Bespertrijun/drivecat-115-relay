@@ -286,3 +286,138 @@ test('a hand-off does not silently drop an unfinished job; a stale load cannot o
   assert.equal(t.app.s.manifest.items[0].path, 'legacy/b.mkv');
   await new Promise((r) => setTimeout(r, 40));
 });
+
+test('P0-6 & P1-8: GET /posts handoff_expire_at propagates into ImportJob and _reset clears cached refs', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const t = setup({ post: { handoff_expire_at: nowSec + 120, handoff_max_expire_at: nowSec + 3600 } });
+  const rangeSha = sha1('r7_exp');
+  t.fake.behave(items[1].sha1, { mode: 'challenge', range: [4096, 8191], expect: rangeSha });
+  t.relay.addSeeder('A', rangeSha);
+
+  await t.app.open({ group: t.payload, fromHash: true });
+  button(t.app.footEl, '继续').click();
+  await until(() => t.app.view === 'select');
+  assert.equal(t.app.s.group.expireAt, nowSec + 120);
+  assert.equal(t.app.s.group.maxExpireAt, nowSec + 3600);
+  assert.ok(Array.isArray(t.app._treeVisible) && t.app._treeVisible.length > 0);
+
+  // Starting import immediately refreshes near-expiry token before challenges
+  button(t.app.footEl, '开始导入').click();
+  await until(() => t.app.s.job.state === 'done');
+  assert.equal(t.app.s.job.stats.handoffRefreshes, 1);
+  assert.equal(t.app._treeVisible, null);
+  assert.equal(t.app.checkRefs, null);
+
+  // Reset releases all progress & tree references for GC
+  t.app._reset();
+  assert.equal(t.app._treeVisible, null);
+  assert.equal(t.app.checkRefs, null);
+  assert.equal(t.app.progressEntries, null);
+  assert.equal(t.app.rowMap, null);
+  assert.equal(t.app.progressListEl, null);
+});
+
+test('P0-R6 & P1-R7: first select view starts keep-alive timer, retries transient error past initial expiry, and startJob frees tree/manifest', async () => {
+  globalThis.document = createDocument();
+  let clockMs = 1_750_000_000_000;
+  const T0 = Math.floor(clockMs / 1000);
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, due: clockMs + Math.max(0, ms), fn });
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    timers.delete(id);
+  };
+  const advanceTo = async (targetMs) => {
+    for (;;) {
+      let earliest = null;
+      for (const entry of timers.values()) {
+        if (entry.due <= targetMs && (!earliest || entry.due < earliest.due)) earliest = entry;
+      }
+      if (!earliest) {
+        clockMs = Math.max(clockMs, targetMs);
+        break;
+      }
+      timers.delete(earliest.id);
+      clockMs = earliest.due;
+      await earliest.fn();
+    }
+  };
+
+  const fake = new Fake115();
+  const relay = new FakeGroupRelay({
+    base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs,
+    post: {
+      seq: 12, online_seeders: 2, ...sealPost(),
+      handoff_expire_at: T0 + 1800, handoff_max_expire_at: T0 + 86400,
+    },
+  });
+  relay.tokenExpireAt = T0 + 1800;
+  let refreshAttempts = 0;
+  const origHandle = relay.handle.bind(relay);
+  relay.handle = async (req) => {
+    if (req.url.endsWith('/handoff-refresh')) {
+      refreshAttempts++;
+      if (refreshAttempts === 1) return { status: 502, body: JSON.stringify({ error: 'bad_gateway' }) };
+    }
+    return origHandle(req);
+  };
+  const rangeSha = sha1('r6_select_keepalive');
+  fake.behave(items[1].sha1, { mode: 'challenge', range: [4096, 8191], expect: rangeSha });
+  relay.addSeeder('A', rangeSha);
+
+  const { request } = router(fake, relay);
+  const settings = { intervalMs: 0 };
+  const app = new App({
+    request,
+    settings: { get: (k, d) => (k in settings ? settings[k] : d), set: (k, v) => { settings[k] = v; } },
+    getCurrentCid: () => '0',
+    api: new Api115({ request, eccFactory: IDENTITY_ECC, now: () => clockMs }),
+    now: () => clockMs,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    sleep: async () => {},
+  });
+  app.mount();
+  const payload = encodeHandoff({ relay: BASE, groupId: GID, postId: PID, token: TOKEN, encKey: ENC_KEY, macKey: MAC_KEY });
+
+  await app.open({ group: payload, fromHash: true });
+  button(app.footEl, '继续').click();
+  await until(() => app.view === 'select');
+
+  // First open from group view MUST have scheduled the select keep-alive timer
+  assert.notEqual(app._selectRefreshTimer, null);
+  assert.equal(timers.size, 1);
+
+  // Advance to 25m: first refresh hits transient 502, schedules 60s bounded retry
+  await advanceTo((T0 + 1500) * 1000);
+  assert.equal(refreshAttempts, 1);
+  assert.equal(relay.refreshes.length, 0);
+  assert.notEqual(app._selectRefreshTimer, null);
+
+  // Advance 60s: retry succeeds and extends strict tokenExpireAt beyond T0+1800
+  await advanceTo((T0 + 1560) * 1000);
+  assert.equal(refreshAttempts, 2);
+  assert.equal(relay.refreshes.length, 1);
+  assert.equal(app.s.group.handoffToken, relay.refreshes[0].token);
+  assert.ok(relay.tokenExpireAt > T0 + 1800);
+
+  // Advance past original T0+1800 expiry while still on select page, then start import
+  await advanceTo((T0 + 2000) * 1000);
+  button(app.footEl, '开始导入').click();
+  // P1-R7: entering progress view releases tree, selection, expanded, and manifest references
+  assert.equal(app.view, 'progress');
+  assert.equal(app.s.tree, null);
+  assert.equal(app.s.selection, null);
+  assert.equal(app.s.manifest, null);
+  assert.equal(app.s.expanded.size, 0);
+  assert.equal(app._selectRefreshTimer, null);
+
+  await until(() => app.s.job.state === 'done');
+  assert.equal(app.s.job.counts().success, 2);
+  assert.equal(relay.challenges.length, 1);
+  app._reset();
+});

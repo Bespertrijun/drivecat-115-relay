@@ -426,3 +426,379 @@ test('post keys never leave the page; the hand-off token only goes to the relay,
     }
   }
 });
+
+test('sliding handoff refresh keeps long-running group jobs alive and gracefully falls back on old relays', async () => {
+  let clockMs = NOW;
+  const items = [item('1', 'a.mkv'), item('2', 'b.mkv'), item('3', 'c.mkv')];
+  const fake = new Fake115();
+  const relay = new FakeGroupRelay({ base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs });
+  relay.maxExpireAt = Math.floor(NOW / 1000) + 3600; // 1 hour hard cap for test
+  const { request } = router(fake, relay);
+  const api = new Api115({ request, eccFactory: IDENTITY_ECC, now: () => clockMs });
+  for (const it of items) fake.behave(it.sha1, { mode: 'challenge', range: RANGE, expect: sha1(`r${it.id}`) });
+  relay.addSeeder('A', (body) => sha1(`r${body.item_id}`));
+
+  const job = new ImportJob({
+    api,
+    relay: new RelayClient({ request, base: BASE }),
+    group: { groupId: GID, postId: PID, handoffToken: TOKEN, macKey: MAC_KEY },
+    manifest: { items },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 500 },
+    sleep: async () => { clockMs += 26 * 60 * 1000; }, // advance 26m between files (past 20m initial & 25m sliding threshold)
+    now: () => clockMs,
+  });
+
+  await job.run();
+  assert.equal(job.state, 'done');
+  assert.deepEqual(job.counts(), {
+    total: 3, pending: 0, running: 0, success: 3, skipped: 0, unavailable: 0, share_offline: 0, failed: 0, auth_expired: 0,
+  });
+  assert.equal(job.stats.handoffRefreshes, 2);
+  assert.equal(relay.refreshes.length, 2);
+  assert.equal(job.group.handoffToken, relay.refreshes[1].token);
+  assert.equal(relay.refreshes[1].expireAt, relay.maxExpireAt); // clamped to ceiling
+
+  // Old Relay returning 404 not_found on /handoff-refresh degrades silently without blocking challenges.
+  let clock2 = NOW;
+  const fake2 = new Fake115();
+  const relay2 = new FakeGroupRelay({ base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clock2 });
+  relay2.refreshUnsupported = true;
+  const { request: req2 } = router(fake2, relay2);
+  fake2.behave(items[0].sha1, { mode: 'challenge', range: RANGE, expect: sha1('r1') });
+  fake2.behave(items[1].sha1, { mode: 'challenge', range: RANGE, expect: sha1('r2') });
+  relay2.addSeeder('A', (body) => sha1(`r${body.item_id}`));
+  const job2 = new ImportJob({
+    api: new Api115({ request: req2, eccFactory: IDENTITY_ECC, now: () => clock2 }),
+    relay: new RelayClient({ request: req2, base: BASE }),
+    group: { groupId: GID, postId: PID, handoffToken: TOKEN, macKey: MAC_KEY },
+    manifest: { items: items.slice(0, 2) },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 500 },
+    sleep: async () => { clock2 += 25 * 60 * 1000; },
+    now: () => clock2,
+  });
+  await job2.run();
+  assert.equal(job2.state, 'done');
+  assert.equal(job2.counts().success, 2);
+  assert.equal(relay2.calls.filter((c) => c.path.endsWith('/handoff-refresh')).length, 1);
+});
+
+test('large directory dedup and O(1) counts handle 2,000 files cleanly', async () => {
+  const N = 2000;
+  const items = Array.from({ length: N }, (_, i) => item(String(i + 1), `Bulk/f${i}.mkv`, 100));
+  const fake = new Fake115();
+  const bulkCid = fake.addDir('0', 'Bulk');
+  // Pre-seed half the files in target directory to exercise Map dedup.
+  for (let i = 0; i < N / 2; i++) fake.addFile(bulkCid, `f${i}.mkv`, items[i].sha1, 100);
+  const { request } = router(fake, null);
+  const job = new ImportJob({
+    api: new Api115({ request, eccFactory: IDENTITY_ECC, now: () => NOW }),
+    manifest: { items },
+    emptyDirs: ['Empty1', 'Empty2'],
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 0 },
+    sleep: async () => {},
+    now: () => NOW,
+  });
+  await job.run();
+  assert.equal(job.state, 'done');
+  const c = job.counts();
+  assert.equal(c.total, N);
+  assert.equal(c.skipped, N / 2);
+  assert.equal(c.success, N / 2);
+  assert.equal(c.pending, 0);
+  assert.equal(job.dirsSuccessCount(), 2);
+  assert.equal(job.unfinishedCount(), 0);
+});
+
+test('P0-6: near-expiry token refreshes immediately on start and long _prepare (>30m) keeps token alive', async () => {
+  // 1) Token starts with only 3 minutes remaining (expireAt = now + 180): refreshes immediately BEFORE _prepare()!
+  let clockMs = NOW;
+  const startSec = Math.floor(NOW / 1000);
+  const it1 = item('1', 'D1/a.mkv');
+  const fake1 = new Fake115();
+  const relay1 = new FakeGroupRelay({ base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs });
+  fake1.behave(it1.sha1, { mode: 'challenge', range: RANGE, expect: sha1('r1') });
+  relay1.addSeeder('A', sha1('r1'));
+  const { request: req1 } = router(fake1, relay1);
+  const job1 = new ImportJob({
+    api: new Api115({ request: req1, eccFactory: IDENTITY_ECC, now: () => clockMs }),
+    relay: new RelayClient({ request: req1, base: BASE }),
+    group: { groupId: GID, postId: PID, handoffToken: TOKEN, macKey: MAC_KEY, expireAt: startSec + 180 },
+    manifest: { items: [it1] },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 0 },
+    sleep: async () => {},
+    now: () => clockMs,
+  });
+  await job1.run();
+  assert.equal(job1.state, 'done');
+  assert.equal(job1.counts().success, 1);
+  assert.equal(job1.stats.handoffRefreshes, 1);
+  assert.equal(relay1.refreshes[0].at, startSec);
+
+  // 2) _prepare() takes >60 minutes across 9 dirs (each prepIntervalMs advances clock 7 minutes):
+  //    token would expire at +30m if _prepare() did not renew it; enforce strict expiry on relay.
+  let clock2 = NOW;
+  const items2 = Array.from({ length: 9 }, (_, i) => item(String(i + 1), `Dir${i}/f${i}.mkv`));
+  const fake2 = new Fake115();
+  const relay2 = new FakeGroupRelay({ base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clock2 });
+  let curExp2 = Math.floor(NOW / 1000) + 1800;
+  const origHandle2 = relay2.handle.bind(relay2);
+  relay2.handle = async (req) => {
+    const nowSec = Math.floor(clock2 / 1000);
+    if (nowSec >= curExp2) return { status: 403, body: JSON.stringify({ error: 'invalid_handoff_token' }) };
+    const r = await origHandle2(req);
+    if (req.url.endsWith('/handoff-refresh') && r.status === 200) {
+      curExp2 = JSON.parse(r.body).expire_at;
+    }
+    return r;
+  };
+  for (const it of items2) fake2.behave(it.sha1, { mode: 'challenge', range: RANGE, expect: sha1(`r${it.id}`) });
+  relay2.addSeeder('A', (b) => sha1(`r${b.item_id}`));
+  const { request: req2 } = router(fake2, relay2);
+  const job2 = new ImportJob({
+    api: new Api115({ request: req2, eccFactory: IDENTITY_ECC, now: () => clock2 }),
+    relay: new RelayClient({ request: req2, base: BASE }),
+    group: { groupId: GID, postId: PID, handoffToken: TOKEN, macKey: MAC_KEY, expireAt: curExp2 },
+    manifest: { items: items2 },
+    targetCid: '0',
+    options: { prepIntervalMs: 300, intervalMs: 0 },
+    sleep: async () => { clock2 += 7 * 60 * 1000; }, // each dir op advances 7m; 9 dirs > 60m!
+    now: () => clock2,
+  });
+  await job2.run();
+  assert.equal(job2.state, 'done');
+  assert.equal(job2.counts().success, 9);
+  assert.ok(job2.stats.handoffRefreshes >= 2, `expected >=2 refreshes during long _prepare(), got ${job2.stats.handoffRefreshes}`);
+});
+
+test('P1-3 & P2-4: directory list failure is cached per run and non-JSON 404 refresh degrades without blocking', async () => {
+  // P1-3: 15 files in one directory whose listDir fails -> only 1 listDir call + 1 recheckAuth call
+  const items = Array.from({ length: 15 }, (_, i) => item(String(i + 1), `f${i}.mkv`));
+  const fake = new Fake115();
+  const { request } = router(fake, null);
+  const api = new Api115({ request, eccFactory: IDENTITY_ECC, now: () => NOW });
+  let listCalls = 0;
+  let recheckCalls = 0;
+  api.listDir = async () => { listCalls++; throw new Error('目标目录文件超过 100000 限制'); };
+  api.recheckAuth = async () => { recheckCalls++; };
+  const job = new ImportJob({
+    api,
+    manifest: { items },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 0 },
+    sleep: async () => {},
+    now: () => NOW,
+  });
+  await job.run();
+  assert.equal(job.state, 'done');
+  assert.equal(job.counts().failed, 15);
+  assert.equal(listCalls, 1);
+  assert.equal(recheckCalls, 1);
+
+  // P2-4: Plain HTML 404 (code http_404) on handoff-refresh marks unsupported and stops retrying
+  let clockMs = NOW;
+  const items2 = [item('1', 'a.mkv'), item('2', 'b.mkv')];
+  const fake2 = new Fake115();
+  const relay2 = new FakeGroupRelay({ base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs });
+  const origH = relay2.handle.bind(relay2);
+  relay2.handle = async (req) => {
+    if (req.url.endsWith('/handoff-refresh')) {
+      relay2.calls.push({ path: new URL(req.url).pathname, req });
+      return { status: 404, body: '<html>404 Not Found</html>' };
+    }
+    return origH(req);
+  };
+  for (const it of items2) fake2.behave(it.sha1, { mode: 'challenge', range: RANGE, expect: sha1(`r${it.id}`) });
+  relay2.addSeeder('A', (b) => sha1(`r${b.item_id}`));
+  const { request: req2 } = router(fake2, relay2);
+  const job2 = new ImportJob({
+    api: new Api115({ request: req2, eccFactory: IDENTITY_ECC, now: () => clockMs }),
+    relay: new RelayClient({ request: req2, base: BASE }),
+    group: { groupId: GID, postId: PID, handoffToken: TOKEN, macKey: MAC_KEY, expireAt: Math.floor(NOW / 1000) + 120 },
+    manifest: { items: items2 },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 500 },
+    sleep: async () => { clockMs += 5 * 60 * 1000; },
+    now: () => clockMs,
+  });
+  await job2.run();
+  assert.equal(job2.state, 'done');
+  assert.equal(job2.counts().success, 2);
+  assert.equal(relay2.calls.filter((c) => c.path.endsWith('/handoff-refresh')).length, 1);
+});
+
+test('P0-R6: 600000ms intervalMs wakes mid-wait to refresh handoff token under strict expiry', async () => {
+  let clockMs = NOW;
+  const T0 = Math.floor(NOW / 1000);
+  const items = [
+    item('1', 'f1.mkv'),
+    item('2', 'f2.mkv'),
+    item('3', 'f3.mkv'),
+    item('4', 'f4.mkv'),
+    item('5', 'f5.mkv'),
+  ];
+  const fake = new Fake115();
+  const relay = new FakeGroupRelay({
+    base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs,
+  });
+  relay.tokenExpireAt = T0 + 1800;
+  relay.maxExpireAt = T0 + 86400;
+  for (const it of items) fake.behave(it.sha1, { mode: 'challenge', range: RANGE, expect: sha1(`r6_${it.id}`) });
+  relay.addSeeder('A', (body) => sha1(`r6_${body.item_id}`));
+
+  const sleeps = [];
+  const { request } = router(fake, relay);
+  const job = new ImportJob({
+    api: new Api115({ request, eccFactory: IDENTITY_ECC, now: () => clockMs }),
+    relay: new RelayClient({ request, base: BASE }),
+    group: {
+      groupId: GID, postId: PID, handoffToken: TOKEN, macKey: MAC_KEY,
+      expireAt: T0 + 1800, maxExpireAt: T0 + 86400, receivedAt: T0,
+    },
+    manifest: { items },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 600_000 },
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clockMs += ms;
+    },
+    now: () => clockMs,
+  });
+
+  await job.run();
+  assert.equal(job.state, 'done');
+  assert.equal(job.counts().success, 5);
+  assert.equal(job.counts().failed, 0);
+  assert.equal(relay.refreshes.length, 1);
+  assert.equal(relay.refreshes[0].at, T0 + 1500);
+  assert.deepEqual(sleeps, [600_000, 600_000, 300_000, 300_000, 600_000]);
+  assert.equal(relay.challenges.length, 5);
+});
+
+test('P1-R6: transient listDir network/5xx errors retry before caching, deterministic errors cache immediately', async () => {
+  const { Api115Error } = require('../src/api115');
+  const items = [item('1', 'a.mkv'), item('2', 'b.mkv'), item('3', 'c.mkv')];
+
+  // 1. Two transient network failures followed by success → all 3 files succeed
+  const fake1 = new Fake115();
+  const { request: req1 } = router(fake1, null);
+  const api1 = new Api115({ request: req1, eccFactory: IDENTITY_ECC, now: () => NOW });
+  let listCalls1 = 0;
+  const origList1 = api1.listDir.bind(api1);
+  api1.listDir = async (cid) => {
+    listCalls1++;
+    if (listCalls1 <= 2) throw new Api115Error('115 网络错误', { kind: 'network' });
+    return origList1(cid);
+  };
+  const job1 = new ImportJob({
+    api: api1,
+    manifest: { items },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 0, listRetryDelaysMs: [10, 20] },
+    sleep: async () => {},
+    now: () => NOW,
+  });
+  await job1.run();
+  assert.equal(job1.state, 'done');
+  assert.equal(listCalls1, 3);
+  assert.equal(job1.counts().success, 3);
+
+  // 2. Deterministic directory limit error → fails immediately without retries and caches across all 3 files
+  const fake2 = new Fake115();
+  const { request: req2 } = router(fake2, null);
+  const api2 = new Api115({ request: req2, eccFactory: IDENTITY_ECC, now: () => NOW });
+  let listCalls2 = 0;
+  api2.listDir = async () => {
+    listCalls2++;
+    throw new Api115Error('目标目录文件超过 100000 个', { kind: 'list' });
+  };
+  const job2 = new ImportJob({
+    api: api2,
+    manifest: { items },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 0, listRetryDelaysMs: [10, 20] },
+    sleep: async () => {},
+    now: () => NOW,
+  });
+  await job2.run();
+  assert.equal(job2.state, 'done');
+  assert.equal(listCalls2, 1);
+  assert.equal(job2.counts().failed, 3);
+
+  // 3. HTTP 429 / 503 transient errors retry up to 2 times then cache when exhausted (still only 3 total calls across 3 files)
+  for (const status of [429, 503]) {
+    const fake3 = new Fake115();
+    const { request: req3 } = router(fake3, null);
+    const api3 = new Api115({ request: req3, eccFactory: IDENTITY_ECC, now: () => NOW });
+    let listCalls3 = 0;
+    api3.listDir = async () => {
+      listCalls3++;
+      throw new Api115Error(`HTTP ${status}`, { kind: 'http', status });
+    };
+    const job3 = new ImportJob({
+      api: api3,
+      manifest: { items },
+      targetCid: '0',
+      options: { prepIntervalMs: 0, intervalMs: 0, listRetryDelaysMs: [5, 5] },
+      sleep: async () => {},
+      now: () => NOW,
+    });
+    await job3.run();
+    assert.equal(job3.state, 'done');
+    assert.equal(listCalls3, 3);
+    assert.equal(job3.counts().failed, 3);
+  }
+});
+
+test('P1-6: single long multi-page listDir refreshes handoff token mid-pagination under strict expiry', async () => {
+  const T0 = Math.floor(NOW / 1000);
+  // Start at +1400s (only 400s before initial +1800s expiry); 3 pages * 200s = 600s > remaining 400s!
+  let clockMs = (T0 + 1400) * 1000;
+  const targetItem = item('1', 'after_big_dir.mkv');
+  const fake = new Fake115();
+  // Seed 2500 existing files in root so listDir takes 3 pages (1000 + 1000 + 500)
+  for (let i = 0; i < 2500; i++) {
+    fake.addFile('0', `existing_${i}.bin`, sha1(`exist_${i}`), 10);
+  }
+  const relay = new FakeGroupRelay({
+    base: BASE, groupId: GID, postId: PID, token: TOKEN, macKey: MAC_KEY, now: () => clockMs,
+  });
+  relay.tokenExpireAt = T0 + 1800;
+  relay.maxExpireAt = T0 + 86400;
+  fake.behave(targetItem.sha1, { mode: 'challenge', range: RANGE, expect: sha1('r_bigdir') });
+  relay.addSeeder('A', sha1('r_bigdir'));
+
+  const { request: baseReq } = router(fake, relay);
+  let pageRequests = 0;
+  const request = async (req) => {
+    const res = await baseReq(req);
+    if (req.url.startsWith('https://webapi.115.com/files?')) {
+      pageRequests++;
+      clockMs += 200 * 1000; // Each listDir page takes 200s; 3 pages = 600s crossing T0+1500 & T0+1800
+    }
+    return res;
+  };
+  const job = new ImportJob({
+    api: new Api115({ request, eccFactory: IDENTITY_ECC, now: () => clockMs }),
+    relay: new RelayClient({ request, base: BASE }),
+    group: {
+      groupId: GID, postId: PID, handoffToken: TOKEN, macKey: MAC_KEY,
+      expireAt: T0 + 1800, maxExpireAt: T0 + 86400, receivedAt: T0,
+    },
+    manifest: { items: [targetItem] },
+    targetCid: '0',
+    options: { prepIntervalMs: 0, intervalMs: 0 },
+    sleep: async () => {},
+    now: () => clockMs,
+  });
+
+  await job.run();
+  assert.equal(pageRequests, 3);
+  assert.equal(job.state, 'done');
+  assert.equal(job.counts().success, 1);
+  assert.ok(relay.refreshes.length >= 1, 'expected refresh during multi-page listDir');
+  assert.equal(relay.challenges.length, 1);
+});

@@ -262,11 +262,12 @@ class Api115 {
     return { entries: raw.map(toEntry), count: parseInt(data.count || 0, 10) || 0 };
   }
 
-  /** 列出目录下全部条目（自动翻页）。失败抛 Api115Error（不会把失败当成空目录）。 */
-  async listDir(cid) {
+  /** 列出目录下全部条目（自动翻页）。支持可选 onPage 回调用于分页间取消检查与交接令牌续期。失败抛 Api115Error。 */
+  async listDir(cid, { onPage } = {}) {
     const all = [];
     let offset = 0;
     for (let page = 0; page < LIST_MAX_PAGES; page++) {
+      if (onPage) await onPage(page);
       const { entries, count } = await this._listPage(cid, offset, LIST_PAGE_LIMIT, 'user_ptime', '0');
       all.push(...entries);
       if (entries.length < LIST_PAGE_LIMIT) return all;

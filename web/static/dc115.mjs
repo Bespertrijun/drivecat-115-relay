@@ -12,7 +12,7 @@ export const MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
 /** Max decompressed manifest JSON (§3.2), enforced while decompressing (gzip-bomb guard). */
 export const MAX_PLAINTEXT_BYTES = 16 * 1024 * 1024;
 /** §3.1 limits (same as testdata/gen_vectors.py). Lengths are in Unicode code points. */
-export const MAX_ITEMS = 5000;
+export const MAX_ITEMS = 100000;
 export const MAX_EMPTY_DIRS = 5000;
 export const MAX_PATH_SEGMENTS = 32;
 export const MAX_SEGMENT_CHARS = 255;

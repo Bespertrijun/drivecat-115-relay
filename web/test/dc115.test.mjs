@@ -310,7 +310,7 @@ test('manifest validation rejects every §3.1 violation', async (t) => {
     'created_at negative': (m) => { m.created_at = -1; },
     'created_at missing': (m) => { delete m.created_at; },
     'items empty': (m) => { m.items = []; },
-    'items > 5000': (m) => { m.items = Array.from({ length: 5001 }, (_, i) => ({ ...m.items[0], id: String(i), path: `f${i}` })); },
+    'items > MAX_ITEMS': (m) => { m.items = Array.from({ length: dc.MAX_ITEMS + 1 }, (_, i) => ({ ...m.items[0], id: String(i), path: `f${i}` })); },
     'item not object': (m) => { m.items[0] = 'x'; },
     'id missing': (m) => { delete m.items[0].id; },
     'id empty': (m) => { m.items[0].id = ''; },

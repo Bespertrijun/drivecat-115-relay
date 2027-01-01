@@ -304,6 +304,184 @@ func TestGroupHandoffToken(t *testing.T) {
 	expect(t, e.do("GET", "/v1/groups/"+g.ID+"/posts/"+pid, nil, h(tok2)...), http.StatusForbidden, errInvalidHandoff)
 }
 
+func TestGroupHandoffSlidingRefresh(t *testing.T) {
+	e := groupEnv(t)
+	g := e.newGroup()
+	code := e.invite(g)
+	m1, m2, m3 := e.mustJoin(g, code, "web"), e.mustJoin(g, code, "web"), e.mustJoin(g, code, "web")
+	pid, other := e.newPost(g, g.OwnerSecret), e.newPost(g, g.OwnerSecret)
+
+	issue := func(m tMember) (tok string, exp, maxExp int64) {
+		r := e.gdo("POST", g.ID+"/posts/"+pid+"/handoff-token", m.Secret, nil)
+		expect(t, r, http.StatusOK, "")
+		v := r.json(t)
+		tok, _ = v["handoff_token"].(string)
+		exp = int64(v["expire_at"].(float64))
+		maxExp = int64(v["max_expire_at"].(float64))
+		return tok, exp, maxExp
+	}
+	refresh := func(p, tok string, hdr ...string) resp {
+		return e.do("POST", "/v1/groups/"+g.ID+"/posts/"+p+"/handoff-refresh", nil,
+			append([]string{"X-Handoff-Token", tok}, hdr...)...)
+	}
+
+	t0 := e.clk.Now().Unix()
+	tok1, exp1, max1 := issue(m1)
+	if exp1 != t0+handoffTTL || max1 != t0+handoffMaxTTL {
+		t.Fatalf("unexpected initial expiry: exp=%d max=%d now=%d", exp1, max1, t0)
+	}
+	// GET /posts/{pid} authenticated with X-Handoff-Token exposes exact server handoff_expire_at / handoff_max_expire_at.
+	gp := e.do("GET", "/v1/groups/"+g.ID+"/posts/"+pid, nil, "X-Handoff-Token", tok1)
+	expect(t, gp, http.StatusOK, "")
+	gpv := gp.json(t)
+	if int64(gpv["handoff_expire_at"].(float64)) != exp1 || int64(gpv["handoff_max_expire_at"].(float64)) != max1 {
+		t.Fatalf("expected GET /posts to return handoff expiry: %v", gpv)
+	}
+	// Member-secret GET omits handoff expiry fields.
+	gpM := e.gdo("GET", g.ID+"/posts/"+pid, m1.Secret, nil)
+	expect(t, gpM, http.StatusOK, "")
+	if _, has := gpM.json(t)["handoff_expire_at"]; has {
+		t.Fatalf("member-secret GET must omit handoff_expire_at")
+	}
+
+	// Kicked and left members lose refresh immediately WHILE their tokens are STILL UNEXPIRED (< 30m).
+	tok2, _, _ := issue(m2)
+	tok3, _, _ := issue(m3)
+	e.clk.Advance(10 * time.Minute) // T+10m: both tok2 and tok3 still have 20m remaining!
+	expect(t, e.gdo("DELETE", g.ID+"/members/"+m2.ID, g.OwnerSecret, nil), http.StatusNoContent, "")
+	expect(t, refresh(pid, tok2), http.StatusForbidden, errInvalidHandoff)
+	expect(t, e.do("GET", "/v1/groups/"+g.ID+"/posts/"+pid, nil, "X-Handoff-Token", tok2), http.StatusForbidden, errInvalidHandoff)
+	expect(t, e.gdo("POST", g.ID+"/leave", m3.Secret, nil), http.StatusNoContent, "")
+	expect(t, refresh(pid, tok3), http.StatusForbidden, errInvalidHandoff)
+
+	// Advance another 15 minutes (T+25m): original tok1 still valid, sliding refresh extends +30m and updates last_seen_at (P2-3).
+	e.clk.Advance(15 * time.Minute)
+	r := refresh(pid, tok1)
+	expect(t, r, http.StatusOK, "")
+	rv := r.json(t)
+	tok1b, _ := rv["handoff_token"].(string)
+	exp1b := int64(rv["expire_at"].(float64))
+	max1b := int64(rv["max_expire_at"].(float64))
+	if tok1b == "" || tok1b == tok1 || max1b != max1 || exp1b != e.clk.Now().Unix()+handoffTTL {
+		t.Fatalf("unexpected refresh result: %v", rv)
+	}
+	mem1, err := e.srv.store.GetMember(t.Context(), g.ID, m1.ID)
+	if err != nil || mem1.LastSeenAt != e.clk.Now().Unix() {
+		t.Fatalf("expected handoff-refresh to update last_seen_at=%d, got %v err=%v", e.clk.Now().Unix(), mem1, err)
+	}
+
+	// Wrong post id or missing/forged token rejected.
+	expect(t, refresh(other, tok1b), http.StatusForbidden, errInvalidHandoff)
+	expect(t, e.do("POST", "/v1/groups/"+g.ID+"/posts/"+pid+"/handoff-refresh", nil), http.StatusForbidden, errInvalidHandoff)
+
+	// Advance another 10 minutes (35m total): original tok1 expired, refreshed tok1b works!
+	e.clk.Advance(10 * time.Minute)
+	expect(t, e.do("GET", "/v1/groups/"+g.ID+"/posts/"+pid, nil, "X-Handoff-Token", tok1), http.StatusForbidden, errInvalidHandoff)
+	expect(t, refresh(pid, tok1), http.StatusForbidden, errInvalidHandoff)
+	expect(t, e.do("GET", "/v1/groups/"+g.ID+"/posts/"+pid, nil, "X-Handoff-Token", tok1b), http.StatusOK, "")
+
+	// Keep sliding within the 30m window until the final refresh clamps to max_exp (24h).
+	// At this point now = t0 + 35m and tok1b expires at t0 + 55m (20m left).
+	e.clk.Advance(15 * time.Minute) // t0 + 50m (5m left)
+	rr0 := refresh(pid, tok1b)
+	expect(t, rr0, http.StatusOK, "")
+	curTok, _ := rr0.json(t)["handoff_token"].(string)
+	var lastExp int64
+	for i := 0; i < 49; i++ {
+		e.clk.Advance(28 * time.Minute) // t0 + 50m + 49*28m = t0 + 1422m (< 1440m)
+		rr := refresh(pid, curTok)
+		expect(t, rr, http.StatusOK, "")
+		v := rr.json(t)
+		curTok, _ = v["handoff_token"].(string)
+		lastExp = int64(v["expire_at"].(float64))
+		if int64(v["max_expire_at"].(float64)) != max1 {
+			t.Fatalf("max_expire_at drifted on iter %d: %v", i, v)
+		}
+		if lastExp > max1 {
+			t.Fatalf("expire_at exceeded max_expire_at: %v", v)
+		}
+	}
+	if lastExp != max1 {
+		t.Fatalf("expected final refresh to clamp expire_at=%d to max_exp=%d", lastExp, max1)
+	}
+	// Advance past 24h ceiling (t0 + 1441m): token expires and cannot be refreshed anymore.
+	e.clk.Advance(19 * time.Minute)
+	expect(t, e.do("GET", "/v1/groups/"+g.ID+"/posts/"+pid, nil, "X-Handoff-Token", curTok), http.StatusForbidden, errInvalidHandoff)
+	expect(t, refresh(pid, curTok), http.StatusForbidden, errInvalidHandoff)
+
+	// Legacy token (no max_exp) works until exp and never extends past original exp.
+	nowLegacy := e.clk.Now().Unix()
+	legacyExp := nowLegacy + 600
+	legacyTok := e.srv.groups.signHandoff(g.ID, pid, m1.ID, legacyExp, 0)
+	lr := refresh(pid, legacyTok)
+	expect(t, lr, http.StatusOK, "")
+	if int64(lr.json(t)["expire_at"].(float64)) != legacyExp {
+		t.Fatalf("legacy token must not extend beyond original exp: %v", lr.json(t))
+	}
+
+	// P1-9: Deleting a post immediately invalidates refresh AND purges provider_refs so stale feedback has zero side effects.
+	seeder := e.mustJoin(g, e.invite(g), "plugin")
+	sc := e.dial()
+	sc.groupAuth(g.ID, seeder.Secret)
+	sc.send(map[string]any{"type": "group_register", "groups": []any{map[string]any{
+		"group_id": g.ID, "posts": []any{map[string]any{"post_id": pid, "revision": 1, "items": "all"}},
+	}}})
+	sc.recv("group_register_ack")
+	sc.answer("group_challenge", func(f map[string]any) any {
+		return map[string]any{"type": "challenge_result", "req_id": f["req_id"], "ok": true, "sha1": strings.Repeat("b", 40)}
+	})
+	freshTok, _, _ := issue(m1)
+	chResp := e.do("POST", "/v1/groups/"+g.ID+"/posts/"+pid+"/challenge", map[string]any{
+		"item_id": "1", "start": 0, "end": 4095, "ts": e.clk.Now().Unix(), "mac": strings.Repeat("a", 64),
+	}, "X-Handoff-Token", freshTok)
+	expect(t, chResp, http.StatusOK, "")
+	staleRef, _ := chResp.json(t)["provider_ref"].(string)
+	if staleRef == "" {
+		t.Fatalf("expected non-empty provider_ref")
+	}
+
+	expect(t, e.gdo("DELETE", g.ID+"/posts/"+pid, g.OwnerSecret, nil), http.StatusNoContent, "")
+	expect(t, refresh(pid, freshTok), http.StatusNotFound, errPostNotFound)
+	// Feedback on deleted post stays 204 but DropPosts + handleFeedback produce zero quarantine / zero alert.
+	expect(t, e.do("POST", "/v1/groups/"+g.ID+"/posts/"+pid+"/challenge-feedback",
+		map[string]any{"provider_ref": staleRef}, "X-Handoff-Token", freshTok), http.StatusNoContent, "")
+	if bad, alert := e.srv.groups.gh.Feedback(g.ID, pid, staleRef, m1.ID); bad != "" || alert {
+		t.Fatalf("expected deleted post provider_ref to be purged, got bad=%q alert=%v", bad, alert)
+	}
+}
+
+func TestGroupHandoffRefreshRateLimitAndForgedLockout(t *testing.T) {
+	e := groupEnv(t, func(o *envOpts) { o.cfg.AuthFailPerHour = 2 })
+	g := e.newGroup()
+	m := e.mustJoin(g, e.invite(g), "web")
+	pid := e.newPost(g, g.OwnerSecret)
+	r := e.gdo("POST", g.ID+"/posts/"+pid+"/handoff-token", m.Secret, nil)
+	expect(t, r, http.StatusOK, "")
+	tok, _ := r.json(t)["handoff_token"].(string)
+	ip := "198.51.100.77"
+
+	// Forged token on handoff-refresh triggers (gid, IP) lockout after AuthFailPerHour attempts.
+	forged := tok[:len(tok)-1] + map[bool]string{true: "1", false: "0"}[tok[len(tok)-1] == '0']
+	for i := 0; i < 2; i++ {
+		expect(t, e.do("POST", "/v1/groups/"+g.ID+"/posts/"+pid+"/handoff-refresh", nil,
+			"X-Handoff-Token", forged, "X-Real-Ip", ip), http.StatusForbidden, errInvalidHandoff)
+	}
+	expect(t, e.do("POST", "/v1/groups/"+g.ID+"/posts/"+pid+"/handoff-refresh", nil,
+		"X-Handoff-Token", forged, "X-Real-Ip", ip), http.StatusTooManyRequests, errTooManyAttempts)
+
+	// Valid refreshes from a clean IP hit per-member cmdLimit (30/min) cleanly with 429 rate_limited.
+	cleanIP := "198.51.100.78"
+	cur := tok
+	for i := 0; i < commandsPerMinute; i++ {
+		rr := e.do("POST", "/v1/groups/"+g.ID+"/posts/"+pid+"/handoff-refresh", nil,
+			"X-Handoff-Token", cur, "X-Real-Ip", cleanIP)
+		expect(t, rr, http.StatusOK, "")
+		cur, _ = rr.json(t)["handoff_token"].(string)
+	}
+	expect(t, e.do("POST", "/v1/groups/"+g.ID+"/posts/"+pid+"/handoff-refresh", nil,
+		"X-Handoff-Token", cur, "X-Real-Ip", cleanIP), http.StatusTooManyRequests, errRateLimited)
+}
+
 // Only forged tokens count towards the (gid, IP) lockout: a userscript that
 // keeps retrying with an authentic but expired token must not lock the
 // address (and with it the web page and plugin) out of the whole group.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         dc115 秒传导入（115 网页版）
 // @namespace    dc115-rapid
-// @version      0.2.0
+// @version      0.3.0
 // @description  在 115 网页上接收 dc115-v1 分享链接与 dc115 群组网页交接的单帖秒存，用自己的 115 账号秒传到当前目录（无需安装 DriveCat）
 // @author       Bespertrijun
 // @license      Apache-2.0
@@ -453,11 +453,12 @@ class Api115 {
     return { entries: raw.map(toEntry), count: parseInt(data.count || 0, 10) || 0 };
   }
 
-  /** 列出目录下全部条目（自动翻页）。失败抛 Api115Error（不会把失败当成空目录）。 */
-  async listDir(cid) {
+  /** 列出目录下全部条目（自动翻页）。支持可选 onPage 回调用于分页间取消检查与交接令牌续期。失败抛 Api115Error。 */
+  async listDir(cid, { onPage } = {}) {
     const all = [];
     let offset = 0;
     for (let page = 0; page < LIST_MAX_PAGES; page++) {
+      if (onPage) await onPage(page);
       const { entries, count } = await this._listPage(cid, offset, LIST_PAGE_LIMIT, 'user_ptime', '0');
       all.push(...entries);
       if (entries.length < LIST_PAGE_LIMIT) return all;
@@ -708,7 +709,7 @@ const MAX_PAYLOAD = 2097152; // §3.2：解码后的封包 ≤ 2 MiB，且 > 29 
 const MIN_PAYLOAD = 1 + 12 + 16;
 const MAX_JSON_BYTES = 16 * 1024 * 1024; // §3.2：解压后 ≤ 16 MiB，边解压边限长（防 gzip 炸弹）
 // §3.1 上限（与 testdata/gen_vectors.py 一致），长度按 Unicode 码点计
-const MAX_ITEMS = 5000;
+const MAX_ITEMS = 100000;
 const MAX_EMPTY_DIRS = 5000;
 const MAX_PATH_SEGMENTS = 32;
 const MAX_SEGMENT_CHARS = 255;
@@ -1915,6 +1916,7 @@ function normalizeRelayBase(input) {
 
 const ID12_RE = /^[A-Za-z0-9]{12}$/;
 const SHA1_RE = /^[0-9a-f]{40}$/;
+const HANDOFF_TOKEN_RE = /^[A-Za-z0-9_.-]{1,512}$/;
 const MAX_AVOID = 6; // GROUPS_PROTOCOL.md §9.6：avoid 最多 6 项
 const MAX_PROVIDER_REF = 64;
 
@@ -2004,7 +2006,7 @@ class RelayClient {
     return data.sha1;
   }
 
-  // ── 群组单帖接口（交接令牌只能访问这三个，GROUPS_PROTOCOL.md §8） ─────────
+  // ── 群组单帖接口（交接令牌只能访问这四个，GROUPS_PROTOCOL.md §8） ─────────
 
   /**
    * GET /v1/groups/{gid}/posts/{pid}：帖子密文与明文元数据（作者、revision、在线保种人数…）。
@@ -2048,6 +2050,24 @@ class RelayClient {
     await this._call('POST', `${groupPostPath(groupId, postId)}/challenge-feedback`, {
       handoffToken, body: { provider_ref: providerRef }, scope: 'group', empty: true,
     });
+  }
+
+  /**
+   * POST …/posts/{pid}/handoff-refresh（§8.1）：滑动续期交接令牌（单次续 30 分钟，受 24 小时总上限约束）。
+   * @returns {Promise<{handoffToken: string, expireAt: number, maxExpireAt: number|null}>}
+   */
+  async groupRefreshHandoff(groupId, postId, handoffToken) {
+    const data = await this._call('POST', `${groupPostPath(groupId, postId)}/handoff-refresh`, {
+      handoffToken, scope: 'group',
+    });
+    if (typeof data.handoff_token !== 'string' || !HANDOFF_TOKEN_RE.test(data.handoff_token)) {
+      throw new RelayError(200, 'bad_response', '续期响应缺少合法的 handoff_token', 'group');
+    }
+    if (!Number.isSafeInteger(data.expire_at) || data.expire_at < 1) {
+      throw new RelayError(200, 'bad_response', '续期响应缺少合法的 expire_at', 'group');
+    }
+    const maxExpireAt = Number.isSafeInteger(data.max_expire_at) && data.max_expire_at >= 1 ? data.max_expire_at : null;
+    return { handoffToken: data.handoff_token, expireAt: data.expire_at, maxExpireAt };
   }
 }
 
@@ -2096,11 +2116,21 @@ const DEFAULTS = Object.freeze({
   intervalMs: 500,
   prepIntervalMs: 300, // 准备阶段每次建目录 / 列举后的间隔（防 115 频率限制）
   backoffsMs: [2000, 5000],
+  listRetryDelaysMs: [1000, 2000], // P1-R6：目录列举瞬时网络/5xx/429 错误的有界重试退避
   maxRounds: 3,
   maxSeeders: 3, // 群组：同一文件最多尝试几个不同保种者的应答
   verifyAttempts: 3,
   verifyIntervalMs: 1000,
+  handoffRefreshBeforeSec: 300, // 群组交接令牌到期前 5 分钟自动滑动续期
+  handoffRefreshIntervalSec: 1200, // 未知 expire_at 时按 20 分钟间隔自动续期（小于 30 分钟 TTL）
 });
+
+function isTransientListError(e) {
+  if (e instanceof Api115Error) {
+    return e.kind === 'network' || (e.kind === 'http' && (e.status === 429 || e.status >= 500));
+  }
+  return false;
+}
 
 class CancelledError extends Error {
   constructor() {
@@ -2213,9 +2243,67 @@ class ImportJob {
     this.accountId = null; // 第一次运行时登录的 115 user_id；之后每次运行 / 复核都必须一致
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
+    this._listingIdx = new Map(); // cid → { dirs: Map<name, id>, dirsTrim: Map<trimmed, id>, fileKeys: Set }
+    this._listErrors = new Map(); // cid → Error（单次任务内缓存确定性列举失败，避免同目录数万文件重复请求）
     this.relayBlocked = null; // 本次运行里 Relay 已拒绝鉴权：之后需要 challenge 的文件直接失败（值为提示文字）
-    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0, badSeeders: 0 };
+    this.stats = { initCalls: 0, relayChallenges: 0, localAnswers: 0, dirsCreated: 0, badSeeders: 0, handoffRefreshes: 0 };
     this._cancelWaiters = new Set();
+    this._counts = this._initCounts();
+    this._dirsSuccess = 0;
+    this._handoffRefreshUnsupported = false;
+    this._refreshPromise = null;
+    const nowSec = Math.floor(this.now() / 1000);
+    if (this.group) {
+      const exp = this.group.expireAt;
+      const receivedAt = this.group.receivedAt;
+      if (Number.isSafeInteger(exp) && exp > 0) {
+        // 精确已知服务端到期时间：不加 60s 下限钳制，临近过期（<5m）在 run() 启动时立即续期
+        this._handoffNextRefreshAt = exp - this.options.handoffRefreshBeforeSec;
+      } else if (Number.isSafeInteger(receivedAt) && receivedAt > 0) {
+        // 旧 Relay 未回传 handoff_expire_at：把勾选等待时长计入续期窗口（已等 >=5m 则启动立即续期）
+        this._handoffNextRefreshAt = nowSec - receivedAt >= 300
+          ? nowSec
+          : receivedAt + Math.min(900, this.options.handoffRefreshIntervalSec);
+      } else {
+        this._handoffNextRefreshAt = nowSec + this.options.handoffRefreshIntervalSec;
+      }
+    } else {
+      this._handoffNextRefreshAt = Infinity;
+    }
+  }
+
+  _initCounts() {
+    const c = { total: this.files.length, pending: 0, running: 0 };
+    for (const s of FINAL_STATUSES) c[s] = 0;
+    for (const f of this.files) c[f.status] = (c[f.status] || 0) + 1;
+    return c;
+  }
+
+  _recountAll() {
+    this._counts = this._initCounts();
+    let ok = 0;
+    for (const d of this.dirs) if (d.status === 'success') ok++;
+    this._dirsSuccess = ok;
+  }
+
+  _setFileStatus(f, status, message) {
+    const prev = f.status;
+    if (prev !== status) {
+      if (this._counts[prev] !== undefined) this._counts[prev]--;
+      this._counts[status] = (this._counts[status] || 0) + 1;
+      f.status = status;
+    }
+    if (message !== undefined) f.message = message;
+  }
+
+  _setDirStatus(d, status, message) {
+    const prev = d.status;
+    if (prev !== status) {
+      if (prev === 'success') this._dirsSuccess--;
+      if (status === 'success') this._dirsSuccess++;
+      d.status = status;
+    }
+    if (message !== undefined) d.message = message;
   }
 
   /** 状态的中文名（群组帖子里应答方叫「保种者」）。 */
@@ -2231,19 +2319,21 @@ class ImportJob {
     }
   }
 
-  /** 还没完成、可以「继续」或「重试」的条目数（文件 + 空目录）。 */
+  /** 已成功创建 / 已存在的空目录数量（O(1)）。 */
+  dirsSuccessCount() {
+    return this._dirsSuccess;
+  }
+
+  /** 还没完成、可以「继续」或「重试」的条目数（文件 + 空目录，O(1)）。 */
   unfinishedCount() {
+    const c = this._counts;
     let n = 0;
-    for (const e of this.files) if (UNFINISHED_STATUSES.has(e.status)) n++;
-    for (const d of this.dirs) if (d.status !== 'success') n++;
-    return n;
+    for (const s of UNFINISHED_STATUSES) n += c[s] || 0;
+    return n + (this.dirs.length - this._dirsSuccess);
   }
 
   counts() {
-    const c = { total: this.files.length, pending: 0, running: 0 };
-    for (const s of FINAL_STATUSES) c[s] = 0;
-    for (const f of this.files) c[f.status] = (c[f.status] || 0) + 1;
-    return c;
+    return { ...this._counts };
   }
 
   cancel() {
@@ -2302,6 +2392,41 @@ class ImportJob {
   }
 
   /**
+   * P0-R6：覆盖长间隔等待（最长 600000ms）与重试退避的续期等待：
+   * 若剩余等待跨过 _handoffNextRefreshAt，先在续期点唤醒刷新交接令牌，再继续睡完剩余时长。
+   */
+  async _waitWithHandoffRefresh(ms) {
+    if (!(ms > 0)) return;
+    let remaining = ms;
+    while (remaining > 0) {
+      this._checkCancel();
+      if (!this.group || !this.relay || this.relayBlocked || this._handoffRefreshUnsupported
+          || !Number.isFinite(this._handoffNextRefreshAt)) {
+        await this._wait(remaining);
+        return;
+      }
+      const untilRefreshMs = (this._handoffNextRefreshAt * 1000) - this.now();
+      if (untilRefreshMs <= 0) {
+        const prevNext = this._handoffNextRefreshAt;
+        await this._maybeRefreshHandoff();
+        if (!Number.isFinite(this._handoffNextRefreshAt)
+            || ((this._handoffNextRefreshAt * 1000) - this.now() <= 0 && this._handoffNextRefreshAt === prevNext)) {
+          await this._wait(remaining);
+          return;
+        }
+        continue;
+      }
+      if (remaining <= untilRefreshMs) {
+        await this._wait(remaining);
+        return;
+      }
+      await this._wait(untilRefreshMs);
+      remaining -= untilRefreshMs;
+      await this._maybeRefreshHandoff();
+    }
+  }
+
+  /**
    * @param {'resume'|'retry'} mode resume：处理 pending / auth_expired；retry：重试 failed / share_offline / auth_expired
    */
   async run(mode = 'resume') {
@@ -2321,9 +2446,12 @@ class ImportJob {
         d.message = '';
       }
     }
+    this._recountAll();
     // 每次运行都重新列举：暂停期间用户可能换了账号重新登录，或在 115 里删改了目录
     this.dirIds = new Map([['', this.targetCid]]);
     this.listings = new Map();
+    this._listingIdx = new Map();
+    this._listErrors = new Map();
     this.relayBlocked = null;
     this.state = 'running';
     this.error = '';
@@ -2334,14 +2462,16 @@ class ImportJob {
       // 不用缓存的 user_id / userkey：暂停期间用户可能换了账号
       await this.api.ensureLogin({ force: true });
       this._checkAccount();
+      await this._maybeRefreshHandoff();
       await this._prepare();
       let first = true;
       for (const f of this.files) {
         if (f.status !== 'pending') continue;
         this._checkCancel();
         this._checkAccount();
-        if (!first && this.options.intervalMs > 0) await this._wait(this.options.intervalMs);
+        if (!first && this.options.intervalMs > 0) await this._waitWithHandoffRefresh(this.options.intervalMs);
         first = false;
+        await this._maybeRefreshHandoff();
         this.current = f;
         await this._uploadOne(f);
         this.current = null;
@@ -2350,30 +2480,18 @@ class ImportJob {
     } catch (e) {
       const f = this.current;
       if (e instanceof CancelledError) {
-        if (f) {
-          f.status = 'pending';
-          f.message = '已取消';
-        }
+        if (f) this._setFileStatus(f, 'pending', '已取消');
         this.state = 'cancelled';
       } else if (e instanceof AuthExpiredError) {
-        if (f) {
-          f.status = 'auth_expired';
-          f.message = e.message;
-        }
+        if (f) this._setFileStatus(f, 'auth_expired', e.message);
         this.state = 'paused';
         this.error = e.message;
       } else if (e instanceof AccountChangedError) {
-        if (f) {
-          f.status = 'pending';
-          f.message = '115 账号已切换，未处理';
-        }
+        if (f) this._setFileStatus(f, 'pending', '115 账号已切换，未处理');
         this.state = 'error';
         this.error = e.message;
       } else {
-        if (f) {
-          f.status = 'failed';
-          f.message = errMessage(e);
-        }
+        if (f) this._setFileStatus(f, 'failed', errMessage(e));
         this.state = 'error';
         this.error = errMessage(e);
       }
@@ -2384,17 +2502,117 @@ class ImportJob {
     }
   }
 
+  // ── 群组交接令牌滑动续期（GROUPS_PROTOCOL.md §8.1） ─────────────────────
+
+  async _maybeRefreshHandoff() {
+    if (!this.group || !this.relay || this.relayBlocked || this._handoffRefreshUnsupported) return;
+    if (typeof this.relay.groupRefreshHandoff !== 'function') return;
+    const nowSec = Math.floor(this.now() / 1000);
+    if (nowSec < this._handoffNextRefreshAt) return;
+    if (this._refreshPromise) {
+      await this._refreshPromise;
+      return;
+    }
+    const { groupId, postId, handoffToken } = this.group;
+    this._refreshPromise = (async () => {
+      try {
+        const res = await this.relay.groupRefreshHandoff(groupId, postId, handoffToken);
+        this.group.handoffToken = res.handoffToken;
+        this.group.expireAt = res.expireAt;
+        this.stats.handoffRefreshes++;
+        if (res.maxExpireAt && res.expireAt >= res.maxExpireAt) {
+          this._handoffNextRefreshAt = Infinity;
+        } else {
+          this._handoffNextRefreshAt = Math.max(nowSec + 60, res.expireAt - this.options.handoffRefreshBeforeSec);
+        }
+      } catch (e) {
+        if (!(e instanceof RelayError)) throw e;
+        if ((e.status === 404 && (e.code === 'not_found' || e.code === 'http_404')) || e.status === 405) {
+          // 旧版 Relay 或反代尚未支持 handoff-refresh（含非 JSON 404），回退到原令牌，不中断当前任务
+          this._handoffRefreshUnsupported = true;
+          this._handoffNextRefreshAt = Infinity;
+        } else if (GROUP_BLOCKING_CODES.has(e.code)) {
+          this.relayBlocked = describeRelayError(e);
+        } else {
+          // 临时网络或限流抖动：60 秒后再试，避免每个文件都打一次续期
+          this._handoffNextRefreshAt = nowSec + 60;
+        }
+      } finally {
+        this._refreshPromise = null;
+      }
+    })();
+    await this._refreshPromise;
+  }
+
   // ── 目录与去重 ─────────────────────────────────────────────────────────
 
-  async _listCached(cid) {
-    if (!this.listings.has(cid)) {
-      try {
-        this.listings.set(cid, await this.api.listDir(cid));
-      } finally {
-        await this._pace();
+  _indexListing(cid, entries) {
+    const dirs = new Map();
+    const dirsTrim = new Map();
+    const fileKeys = new Set();
+    for (const e of entries) {
+      if (e.isDir) {
+        if (!dirs.has(e.name)) dirs.set(e.name, e.id);
+        const trimmed = e.name.trim();
+        if (!dirsTrim.has(trimmed)) dirsTrim.set(trimmed, e.id);
+      } else if (e.sha1) {
+        fileKeys.add(`${e.name}\0${e.sha1}`);
       }
     }
-    return this.listings.get(cid);
+    const idx = { dirs, dirsTrim, fileKeys };
+    this._listingIdx.set(cid, idx);
+    return idx;
+  }
+
+  _recordListingEntry(cid, entry) {
+    const list = this.listings.get(cid);
+    if (list) list.push(entry);
+    const idx = this._listingIdx.get(cid);
+    if (!idx) return;
+    if (entry.isDir) {
+      if (!idx.dirs.has(entry.name)) idx.dirs.set(entry.name, entry.id);
+      const trimmed = entry.name.trim();
+      if (!idx.dirsTrim.has(trimmed)) idx.dirsTrim.set(trimmed, entry.id);
+    } else if (entry.sha1) {
+      idx.fileKeys.add(`${entry.name}\0${entry.sha1}`);
+    }
+  }
+
+  async _listCached(cid) {
+    if (this.listings.has(cid)) return this.listings.get(cid);
+    if (this._listErrors.has(cid)) throw this._listErrors.get(cid);
+    const retryDelays = Array.isArray(this.options.listRetryDelaysMs) ? this.options.listRetryDelaysMs : [];
+    let attempt = 0;
+    try {
+      for (;;) {
+        this._checkCancel();
+        try {
+          const entries = await this.api.listDir(cid, {
+            onPage: async () => {
+              this._checkCancel();
+              await this._maybeRefreshHandoff();
+            },
+          });
+          await this._maybeRefreshHandoff();
+          this.listings.set(cid, entries);
+          this._indexListing(cid, entries);
+          return entries;
+        } catch (e) {
+          if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
+          // P1-R6：瞬时网络/5xx/429 错误先按目录做有界重试，全部耗尽后再缓存失败，避免单次网络波动拖垮整目录
+          if (isTransientListError(e) && attempt < retryDelays.length) {
+            const delay = retryDelays[attempt++];
+            if (delay > 0) await this._waitWithHandoffRefresh(delay);
+            continue;
+          }
+          await this._recheck();
+          this._listErrors.set(cid, e);
+          throw e;
+        }
+      }
+    } finally {
+      await this._pace();
+    }
   }
 
   /**
@@ -2402,13 +2620,16 @@ class ImportJob {
    *   名字找——115 可能规整了目录名（如去掉结尾空格），否则重跑时会一直「已存在却找不到」。
    */
   async _findDir(parentCid, name, loose = false) {
-    const entries = await this._listCached(parentCid);
-    let hit = entries.find((e) => e.isDir && e.name === name);
-    if (!hit && loose) {
-      const trimmed = name.trim();
-      hit = entries.find((e) => e.isDir && e.name.trim() === trimmed);
+    await this._listCached(parentCid);
+    const idx = this._listingIdx.get(parentCid);
+    if (!idx) return null;
+    const exact = idx.dirs.get(name);
+    if (exact !== undefined) return exact;
+    if (loose) {
+      const trimmed = idx.dirsTrim.get(name.trim());
+      if (trimmed !== undefined) return trimmed;
     }
-    return hit ? hit.id : null;
+    return null;
   }
 
   /** DriveCat ensure_115_folder：先查后建；115 拒绝（多为 20004 同名已存在）再按列举找回。 */
@@ -2431,13 +2652,15 @@ class ImportJob {
     if (res.id) {
       this.dirIds.set(path, res.id);
       this.listings.set(res.id, []);
-      this.listings.get(parentCid).push({ id: res.id, name, isDir: true, size: 0, sha1: null });
+      this._indexListing(res.id, []);
+      this._recordListingEntry(parentCid, { id: res.id, name, isDir: true, size: 0, sha1: null });
       this.stats.dirsCreated++;
       return { id: res.id, created: true };
     }
     for (let attempt = 0; attempt < this.options.verifyAttempts; attempt++) {
       if (attempt) await this._wait(this.options.verifyIntervalMs);
       this.listings.delete(parentCid);
+      this._listingIdx.delete(parentCid);
       const again = await this._findDir(parentCid, name, true);
       if (again) {
         this.dirIds.set(path, again);
@@ -2468,6 +2691,7 @@ class ImportJob {
     const createdDirs = new Set();
     for (const path of sorted) {
       this._checkCancel();
+      await this._maybeRefreshHandoff();
       const parent = parentOf(path);
       if (failedDirs.has(parent)) {
         failedDirs.set(path, failedDirs.get(parent));
@@ -2478,46 +2702,43 @@ class ImportJob {
         if (created) createdDirs.add(path);
       } catch (e) {
         if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
-        await this._recheck();
+        if (!this._listErrors.has(this.dirIds.get(parent))) await this._recheck();
         failedDirs.set(path, `创建目录失败：${errMessage(e)}`);
       }
     }
 
     for (const d of pendingDirs) {
       if (failedDirs.has(d.path)) {
-        d.status = 'failed';
-        d.message = failedDirs.get(d.path);
+        this._setDirStatus(d, 'failed', failedDirs.get(d.path));
       } else {
-        d.status = 'success';
-        d.message = createdDirs.has(d.path) ? '已创建' : '已存在';
+        this._setDirStatus(d, 'success', createdDirs.has(d.path) ? '已创建' : '已存在');
       }
       this.emit(d);
     }
 
     for (const f of pendingFiles) {
       this._checkCancel();
+      await this._maybeRefreshHandoff();
       const parent = parentOf(f.path);
       if (failedDirs.has(parent)) {
-        f.status = 'failed';
-        f.message = failedDirs.get(parent);
+        this._setFileStatus(f, 'failed', failedDirs.get(parent));
         this.emit(f);
         continue;
       }
-      let entries;
+      const parentCid = this.dirIds.get(parent);
       try {
-        entries = await this._listCached(this.dirIds.get(parent));
+        await this._listCached(parentCid);
       } catch (e) {
         if (e instanceof AuthExpiredError || e instanceof CancelledError) throw e;
-        await this._recheck();
-        f.status = 'failed';
-        f.message = `列举目标目录失败：${errMessage(e)}`;
+        if (!this._listErrors.has(parentCid)) await this._recheck();
+        this._setFileStatus(f, 'failed', `列举目标目录失败：${errMessage(e)}`);
         this.emit(f);
         continue;
       }
       const name = baseName(f.path);
-      if (entries.some((e) => !e.isDir && e.name === name && e.sha1 === f.item.sha1)) {
-        f.status = 'skipped';
-        f.message = '目标目录已有同名且 SHA1 相同的文件';
+      const idx = this._listingIdx.get(parentCid);
+      if (idx && idx.fileKeys.has(`${name}\0${f.item.sha1}`)) {
+        this._setFileStatus(f, 'skipped', '目标目录已有同名且 SHA1 相同的文件');
         this.emit(f);
       }
     }
@@ -2526,8 +2747,7 @@ class ImportJob {
   // ── 单文件秒传 ─────────────────────────────────────────────────────────
 
   async _uploadOne(f) {
-    f.status = 'running';
-    f.message = '';
+    this._setFileStatus(f, 'running', '');
     this.emit(f);
     const backoffs = this.options.backoffsMs;
     let retries = 0;
@@ -2552,15 +2772,14 @@ class ImportJob {
             : `已尝试 ${avoid.length} 个不同保种者，115 仍返回失败（最后一次：${outcome.message}）`;
         }
         if (why) {
-          f.status = 'failed';
-          f.message = why;
+          this._setFileStatus(f, 'failed', why);
           this.emit(f);
           return;
         }
         f.message = `${rejected}，换一个保种者重新秒传（${avoid.length}/${this.options.maxSeeders}）`;
         this.emit(f);
         // 从头重新握手（拿新的 sign_key）前歇一下，别连续轰炸 115
-        if (this.options.intervalMs > 0) await this._wait(this.options.intervalMs);
+        if (this.options.intervalMs > 0) await this._waitWithHandoffRefresh(this.options.intervalMs);
         continue;
       }
       if (outcome.retry) {
@@ -2568,18 +2787,15 @@ class ImportJob {
           const ms = backoffs[retries++];
           f.message = `${outcome.message}，${ms / 1000}s 后重试（${retries}/${backoffs.length}）`;
           this.emit(f);
-          await this._wait(ms);
+          await this._waitWithHandoffRefresh(ms);
           continue;
         }
-        f.status = 'failed';
-        f.message = `${outcome.message}，已重试 ${backoffs.length} 次`;
+        this._setFileStatus(f, 'failed', `${outcome.message}，已重试 ${backoffs.length} 次`);
       } else {
-        f.status = outcome.status;
-        f.message = outcome.message || '';
+        this._setFileStatus(f, outcome.status, outcome.message || '');
         if (outcome.status === 'success') {
           const cid = this.dirIds.get(parentOf(f.path));
-          const listing = this.listings.get(cid);
-          if (listing) listing.push({ id: '', name: baseName(f.path), isDir: false, size: f.item.size, sha1: f.item.sha1 });
+          this._recordListingEntry(cid, { id: '', name: baseName(f.path), isDir: false, size: f.item.size, sha1: f.item.sha1 });
         }
       }
       this.emit(f);
@@ -2675,6 +2891,10 @@ class ImportJob {
       return { status: 'failed', message: `115 要求校验区间 ${start}-${end}，旧格式链接没有分享方可以应答` };
     }
     if (this.relayBlocked) return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
+    if (this.group) {
+      await this._maybeRefreshHandoff();
+      if (this.relayBlocked) return { status: 'failed', message: `区间校验失败：${this.relayBlocked}` };
+    }
     const ts = Math.floor(this.now() / 1000);
     try {
       if (this.group) {
@@ -2722,8 +2942,8 @@ class ImportJob {
 }
 
 module.exports = {
-  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, GROUP_STATUS_LABELS, DEFAULTS,
-  parentOf, baseName, ancestors, isCheckValueRejection,
+  ImportJob, CancelledError, AccountChangedError, FINAL_STATUSES, STATUS_LABELS, GROUP_STATUS_LABELS,
+  GROUP_BLOCKING_CODES, DEFAULTS, parentOf, baseName, ancestors, isCheckValueRejection,
 };
 },
 "tree": function (module, exports, require) {
@@ -2732,7 +2952,10 @@ module.exports = {
 // 叶子 = 文件，或没有任何子项的空目录；目录节点的勾选状态由叶子推导（全选 / 部分 / 未选）。
 
 function newDir(name, path, parent) {
-  return { name, path, parent, isDir: true, children: new Map(), leaves: [], selCount: 0, selSize: 0, size: 0, fileCount: 0 };
+  return {
+    name, path, parent, isDir: true, children: new Map(), leaves: [],
+    selCount: 0, selFiles: 0, selDirs: 0, selSize: 0, size: 0, fileCount: 0,
+  };
 }
 
 /** 建树（全程迭代、不递归：即便是没校验过的超深路径也不会爆栈）。 */
@@ -2815,9 +3038,13 @@ class Selection {
     leaf.selected = on;
     const delta = on ? 1 : -1;
     const size = leaf.isDir ? 0 : leaf.size;
-    // 空目录叶子本身也是目录节点：它的 selCount 计入自己
+    const dFiles = leaf.isDir ? 0 : delta;
+    const dDirs = leaf.isDir ? delta : 0;
+    // 空目录叶子本身也是目录节点：它的 selCount / selDirs 计入自己
     for (let n = leaf.isDir ? leaf : leaf.parent; n; n = n.parent) {
       n.selCount += delta;
+      n.selFiles += dFiles;
+      n.selDirs += dDirs;
       n.selSize += delta * size;
     }
   }
@@ -2851,8 +3078,8 @@ class Selection {
   }
 
   summary() {
-    const items = this.selectedItems();
-    return { files: items.length, size: items.reduce((s, it) => s + it.size, 0), dirs: this.selectedEmptyDirs().length };
+    const r = this.tree.root;
+    return { files: r.selFiles, size: r.selSize, dirs: r.selDirs };
   }
 }
 
@@ -2882,7 +3109,7 @@ const {
 } = require('./dc115');
 const { RelayClient, RelayError, describeRelayError, normalizeRelayBase } = require('./relay');
 const { Api115 } = require('./api115');
-const { ImportJob, STATUS_LABELS, DEFAULTS } = require('./runner');
+const { ImportJob, STATUS_LABELS, DEFAULTS, GROUP_BLOCKING_CODES } = require('./runner');
 const { buildTree, Selection, formatSize } = require('./tree');
 
 const CSS = `
@@ -2918,20 +3145,23 @@ textarea { resize: vertical; }
 .note { color: #888; font-size: 12px; margin-top: 8px; }
 .info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; color: #444; }
 .info b { font-weight: 600; }
-.tree { border: 1px solid #eee; border-radius: 4px; max-height: 44vh; overflow: auto; padding: 4px 0; }
-.row { display: flex; align-items: center; gap: 6px; padding: 2px 8px; white-space: nowrap; }
+.tree { position: relative; border: 1px solid #eee; border-radius: 4px; max-height: 44vh; overflow: auto; padding: 0; }
+.vinner { position: relative; width: 100%; }
+.vrows { position: absolute; left: 0; right: 0; top: 0; }
+.row { display: flex; align-items: center; gap: 6px; padding: 0 8px; height: 26px; box-sizing: border-box; white-space: nowrap; }
 .row:hover { background: #f5f8ff; }
 .caret { width: 14px; cursor: pointer; color: #888; user-select: none; text-align: center; flex: none; }
-.name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.name { overflow: hidden; text-overflow: ellipsis; flex: 1; white-space: nowrap; }
 .size { color: #888; font-size: 12px; flex: none; }
 .target { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .target input.text { width: 220px; }
 .path { color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 120px; }
 .bar { height: 6px; background: #eee; border-radius: 3px; overflow: hidden; margin: 6px 0 10px; }
 .bar > div { height: 100%; background: #2777f8; width: 0; transition: width .2s; }
-.list { border: 1px solid #eee; border-radius: 4px; max-height: 48vh; overflow: auto; }
-.item { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 8px; border-bottom: 1px solid #f3f3f3; }
-.item .msg { grid-column: 1 / span 2; color: #888; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.list { position: relative; border: 1px solid #eee; border-radius: 4px; max-height: 48vh; overflow: auto; }
+.item { display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto 1fr; align-items: center; gap: 0 8px;
+  padding: 4px 8px; height: 46px; box-sizing: border-box; border-bottom: 1px solid #f3f3f3; overflow: hidden; }
+.item .msg { grid-column: 1 / span 2; color: #888; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item .msg:empty { display: none; }
 .badge { font-size: 12px; padding: 0 6px; border-radius: 8px; background: #eee; color: #555; white-space: nowrap; }
 .badge.success { background: #e6f4ea; color: #137333; }
@@ -2941,6 +3171,12 @@ textarea { resize: vertical; }
 .badge.failed { background: #fce8e6; color: #c5221f; }
 .summary { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 `;
+
+const TREE_ROW_H = 26;
+const TREE_OVERSCAN = 16;
+const PROGRESS_ROW_H = 46;
+const PROGRESS_OVERSCAN = 12;
+const DEFAULT_VIEWPORT_H = 480;
 
 const LINK_ERRORS = {
   empty: '请粘贴分享链接',
@@ -3034,17 +3270,80 @@ class App {
    * @param {()=>string} [deps.getCurrentCid]
    * @param {Api115} [deps.api] 测试时注入
    */
-  constructor({ request, settings, getCurrentCid, api }) {
+  constructor({
+    request, settings, getCurrentCid, api, now, setTimeout: setTimer, clearTimeout: clearTimer, sleep,
+  }) {
     this.request = request;
     this.settings = settings;
     this.getCurrentCid = getCurrentCid || (() => '0');
     this.api = api || new Api115({ request });
+    this.now = now || (() => Date.now());
+    this._setTimeout = setTimer || ((fn, ms) => setTimeout(fn, ms));
+    this._clearTimeout = clearTimer || ((id) => clearTimeout(id));
+    this._sleep = sleep || null;
     this.s = this._fresh();
     this.view = 'input';
     this._summaryQueued = false;
+    this._footDirty = false;
+    this._treeScrollQueued = false;
+    this._progressScrollQueued = false;
+    this._selectRefreshTimer = null;
     // 代号：每次开始 parse / unlock、每次换掉状态都 +1。异步步骤 await 回来后代号变了就放弃，
     // 不把上一个链接的清单 / 密钥写进新链接的状态。
     this._gen = 0;
+  }
+
+  _clearSelectRefreshTimer() {
+    if (this._selectRefreshTimer !== null) {
+      this._clearTimeout(this._selectRefreshTimer);
+      this._selectRefreshTimer = null;
+    }
+  }
+
+  _scheduleSelectHandoffRefresh(retryDelayMs = null) {
+    this._clearSelectRefreshTimer();
+    const s = this.s;
+    const g = s.group;
+    if (!g || !s.relay || s.job || this.view !== 'select') return;
+    if (typeof s.relay.groupRefreshHandoff !== 'function') return;
+    if (g.maxExpireAt && g.expireAt && g.expireAt >= g.maxExpireAt) return;
+    const nowMs = this.now();
+    const targetMs = Number.isSafeInteger(g.expireAt) && g.expireAt > 0
+      ? (g.expireAt - DEFAULTS.handoffRefreshBeforeSec) * 1000
+      : ((g.receivedAt || Math.floor(nowMs / 1000)) + 900) * 1000;
+    const delayMs = retryDelayMs !== null
+      ? retryDelayMs
+      : Math.max(5000, targetMs - nowMs);
+    const gen = this._gen;
+    const timer = this._setTimeout(async () => {
+      this._selectRefreshTimer = null;
+      if (this._gen !== gen || this.s !== s || this.view !== 'select' || s.job) return;
+      try {
+        const res = await s.relay.groupRefreshHandoff(g.groupId, g.postId, g.handoffToken);
+        if (this._gen !== gen || this.s !== s || s.job) return;
+        g.handoffToken = res.handoffToken;
+        g.expireAt = res.expireAt;
+        if (res.maxExpireAt) g.maxExpireAt = res.maxExpireAt;
+        g.selectRefreshFails = 0;
+        this._scheduleSelectHandoffRefresh();
+      } catch (e) {
+        if (this._gen !== gen || this.s !== s || this.view !== 'select' || s.job) return;
+        // 明确不支持（旧 Relay 404/405）或阻断性错误停止保活；瞬时网络/限流抖动做有界重试（60s，最多 5 次）
+        if (e instanceof RelayError) {
+          if ((e.status === 404 && (e.code === 'not_found' || e.code === 'http_404'))
+              || e.status === 405
+              || GROUP_BLOCKING_CODES.has(e.code)) {
+            return;
+          }
+        }
+        g.selectRefreshFails = (g.selectRefreshFails || 0) + 1;
+        if (g.selectRefreshFails <= 5) {
+          this._scheduleSelectHandoffRefresh(60000);
+        }
+      }
+    }, delayMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    this._selectRefreshTimer = timer;
   }
 
   _fresh() {
@@ -3052,14 +3351,31 @@ class App {
       inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
       manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
       targetCid: null, verifiedCid: null, starting: false, error: '',
-      // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post}；card 为解密后的帖子卡片
+      // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post, expireAt, maxExpireAt, receivedAt}；card 为解密后的帖子卡片
       group: null, card: null, groupError: '',
     };
   }
 
-  /** 换成新的状态（丢弃当前链接 / 任务），并让进行中的异步步骤作废。 */
+  /** 换成新的状态（丢弃当前链接 / 任务），释放大清单/虚拟滚动引用，并让进行中的异步步骤作废。 */
   _reset(keep = {}) {
+    this._clearSelectRefreshTimer();
     this._gen++;
+    this._treeVisible = null;
+    this._treeRange = null;
+    this.checkRefs = null;
+    this.treeEl = null;
+    this.treeInnerEl = null;
+    this.treeRowsEl = null;
+    this.summaryEl = null;
+    this.progressEntries = null;
+    this._progressRange = null;
+    this.rowMap = null;
+    this.progressListEl = null;
+    this.progressInnerEl = null;
+    this.progressRowsEl = null;
+    this.progressSummary = null;
+    this.progressBar = null;
+    this.progressState = null;
     this.s = { ...this._fresh(), ...keep };
   }
 
@@ -3208,6 +3524,7 @@ class App {
     s.group = {
       groupId: handoff.group_id, postId: handoff.post_id, handoffToken: handoff.handoff_token,
       encKey: handoff.enc_key, macKey: handoff.mac_key, post: null,
+      receivedAt: Math.floor(this.now() / 1000), expireAt: null, maxExpireAt: null,
     };
     return this.showConfirm('群组帖子秒存', [
       `来自群组网页的单帖秒存，将连接 Relay：${relay.host}，是否继续？`,
@@ -3250,6 +3567,12 @@ class App {
         seq: count(post.seq), revision: post.revision, onlineSeeders: count(post.online_seeders),
         invalidReports: count(post.invalid_reports),
       };
+      if (Number.isSafeInteger(post.handoff_expire_at) && post.handoff_expire_at > 0) {
+        g.expireAt = post.handoff_expire_at;
+      }
+      if (Number.isSafeInteger(post.handoff_max_expire_at) && post.handoff_max_expire_at > 0) {
+        g.maxExpireAt = post.handoff_max_expire_at;
+      }
       s.card = card;
       s.manifest = manifest;
       return this.showSelect();
@@ -3412,7 +3735,9 @@ class App {
       if (stale()) return undefined;
       s.keys = keys;
       s.manifest = manifest;
-      s.meta = { ...s.meta, ...share };
+      // P2-3：清单已解密，不再在 s.meta 中保留高达 2 MiB 的 encrypted_manifest 密文
+      const { encrypted_manifest: _dropManifest, ...shareMeta } = share;
+      s.meta = { ...s.meta, ...shareMeta };
       return this.showSelect();
     } catch (e) {
       if (stale()) return undefined;
@@ -3462,7 +3787,20 @@ class App {
       if (reports) warns.push(h('div', { class: 'warn' }, `有 ${reports} 位群成员反馈这个帖子在 115 上已失效，可能无法秒传。`));
     } else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
 
-    this.treeEl = h('div', { class: 'tree' });
+    this.treeInnerEl = h('div', { class: 'vinner' });
+    this.treeRowsEl = h('div', { class: 'vrows' });
+    this.treeInnerEl.append(this.treeRowsEl);
+    this.treeEl = h('div', { class: 'tree' }, this.treeInnerEl);
+    this.treeEl.addEventListener('scroll', () => {
+      if (this._treeScrollQueued) return;
+      this._treeScrollQueued = true;
+      const run = () => {
+        this._treeScrollQueued = false;
+        if (this.view === 'select') this._renderTreeSlice(false);
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else run();
+    });
     this.summaryEl = h('span', { class: 'note' });
     this.renderTree();
 
@@ -3513,7 +3851,14 @@ class App {
       }),
       btn('开始导入', () => this.startJob(cidInput.value.trim()), 'primary'),
     ]);
+    // P0-R6：必须在 setView('select', ...) 之后启动勾选页保活，否则首次从 group 视图进入时会被 view !== 'select' 拦截
+    this._scheduleSelectHandoffRefresh();
     this.updateSelSummary();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (this.view === 'select') this._renderTreeSlice(false);
+      });
+    }
   }
 
   toggleAll(on) {
@@ -3522,9 +3867,8 @@ class App {
   }
 
   renderTree() {
-    const { tree, selection, expanded } = this.s;
-    this.checkRefs = [];
-    const rows = [];
+    const { tree, expanded } = this.s;
+    const flat = [];
     // 用显式栈做先序遍历（不递归）；子项倒序入栈，出栈顺序就是显示顺序
     const stack = [];
     const pushKids = (node, level) => {
@@ -3533,22 +3877,51 @@ class App {
     pushKids(tree.root, 0);
     while (stack.length) {
       const [kid, level] = stack.pop();
+      const hasKids = kid.isDir && kid.sorted.length > 0;
+      const isOpen = hasKids && expanded.has(kid.path);
+      flat.push({ kid, level, hasKids, isOpen });
+      if (isOpen) pushKids(kid, level + 1);
+    }
+    this._treeVisible = flat;
+    this._treeRange = null;
+    this._renderTreeSlice(true);
+  }
+
+  _renderTreeSlice(force) {
+    if (!this.treeEl || !this._treeVisible) return;
+    const { selection, expanded } = this.s;
+    const flat = this._treeVisible;
+    const totalH = flat.length * TREE_ROW_H;
+    this.treeInnerEl.style.height = `${totalH}px`;
+    const vh = this.treeEl.clientHeight || DEFAULT_VIEWPORT_H;
+    const maxTop = Math.max(0, totalH - vh);
+    if ((this.treeEl.scrollTop || 0) > maxTop) this.treeEl.scrollTop = maxTop;
+    const top = this.treeEl.scrollTop || 0;
+    const start = Math.max(0, Math.floor(top / TREE_ROW_H) - TREE_OVERSCAN);
+    const end = Math.min(flat.length, Math.ceil((top + vh) / TREE_ROW_H) + TREE_OVERSCAN);
+    if (!force && this._treeRange && this._treeRange[0] === start && this._treeRange[1] === end) return;
+    this._treeRange = [start, end];
+    this.treeRowsEl.style.transform = `translateY(${start * TREE_ROW_H}px)`;
+
+    this.checkRefs = [];
+    const rows = [];
+    for (let i = start; i < end; i++) {
+      const { kid, level, hasKids, isOpen } = flat[i];
       const cb = h('input', { type: 'checkbox' });
       cb.addEventListener('change', () => {
         selection.set(kid, cb.checked);
         this.refreshChecks();
       });
       this.checkRefs.push([kid, cb]);
-      const isOpen = kid.isDir && expanded.has(kid.path);
-      const hasKids = kid.isDir && kid.sorted.length > 0;
       const caret = h('span', { class: 'caret' }, hasKids ? (isOpen ? '▾' : '▸') : '');
       if (hasKids) {
         caret.addEventListener('click', () => {
           if (expanded.has(kid.path)) expanded.delete(kid.path);
           else expanded.add(kid.path);
-          const top = this.treeEl.scrollTop;
+          const curTop = this.treeEl.scrollTop;
           this.renderTree();
-          this.treeEl.scrollTop = top;
+          this.treeEl.scrollTop = Math.min(curTop, Math.max(0, this._treeVisible.length * TREE_ROW_H - (this.treeEl.clientHeight || DEFAULT_VIEWPORT_H)));
+          this._renderTreeSlice(false);
         });
       }
       const label = kid.isDir
@@ -3557,9 +3930,8 @@ class App {
       rows.push(h('div', { class: 'row', style: `padding-left:${8 + level * 18}px` },
         caret, cb, h('span', { class: 'name', title: kid.path }, label),
         h('span', { class: 'size' }, kid.isDir ? (hasKids ? `${kid.fileCount} 个文件 · ${formatSize(kid.size)}` : '') : formatSize(kid.size))));
-      if (isOpen) pushKids(kid, level + 1);
     }
-    this.treeEl.replaceChildren(...rows);
+    this.treeRowsEl.replaceChildren(...rows);
     this.refreshChecks();
   }
 
@@ -3602,20 +3974,36 @@ class App {
       }
       if (this.s !== s || this.view !== 'select') return undefined;
     }
+    this._clearSelectRefreshTimer();
     s.targetCid = cid;
     const g = s.group;
     s.job = new ImportJob({
       api: this.api,
       relay: s.legacy ? null : s.relay,
       share: s.legacy || g ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
-      group: g ? { groupId: g.groupId, postId: g.postId, handoffToken: g.handoffToken, macKey: g.macKey } : null,
+      group: g ? {
+        groupId: g.groupId,
+        postId: g.postId,
+        handoffToken: g.handoffToken,
+        macKey: g.macKey,
+        expireAt: g.expireAt,
+        maxExpireAt: g.maxExpireAt,
+        receivedAt: g.receivedAt,
+      } : null,
       manifest: s.manifest,
       itemIds: items.map((it) => it.id),
       emptyDirs,
       targetCid: cid,
       options: { intervalMs: this.intervalMs() },
+      now: this.now,
+      ...(this._sleep ? { sleep: this._sleep } : {}),
       onChange: (job, entry) => this.onJobChange(job, entry),
     });
+    // P1-R7：进入进度页前释放完整目录树、选择集、展开集合与原始大清单引用
+    s.tree = null;
+    s.selection = null;
+    s.expanded = new Set();
+    s.manifest = null;
     this.showProgress();
     this.runJob('resume');
     return undefined;
@@ -3635,16 +4023,31 @@ class App {
   showProgress() {
     const job = this.s.job;
     if (!job) return this.showInput();
+    this._clearSelectRefreshTimer();
+    this._treeVisible = null;
+    this._treeRange = null;
+    this.checkRefs = null;
+    this.treeEl = null;
+    this.treeInnerEl = null;
+    this.treeRowsEl = null;
+    this.summaryEl = null;
+    this.progressEntries = [...job.dirs, ...job.files];
     this.rowMap = new Map();
-    const rows = [];
-    for (const entry of [...job.dirs, ...job.files]) {
-      const badge = h('span', { class: 'badge' });
-      const msg = h('div', { class: 'msg' });
-      const label = entry.type === 'dir' ? `${entry.path}/（空目录）` : entry.path;
-      rows.push(h('div', { class: 'item' }, h('span', { class: 'name', title: label }, label), badge, msg));
-      this.rowMap.set(entry, { badge, msg });
-      this.updateRow(entry);
-    }
+    this._progressRange = null;
+    this.progressInnerEl = h('div', { class: 'vinner' });
+    this.progressRowsEl = h('div', { class: 'vrows' });
+    this.progressInnerEl.append(this.progressRowsEl);
+    this.progressListEl = h('div', { class: 'list', style: 'margin-top:8px' }, this.progressInnerEl);
+    this.progressListEl.addEventListener('scroll', () => {
+      if (this._progressScrollQueued) return;
+      this._progressScrollQueued = true;
+      const run = () => {
+        this._progressScrollQueued = false;
+        if (this.view === 'progress') this._renderProgressSlice(false);
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else run();
+    });
     this.progressSummary = h('div', { class: 'summary' });
     this.progressBar = h('div');
     this.progressState = h('div');
@@ -3652,11 +4055,46 @@ class App {
       this.progressState,
       h('div', { class: 'bar' }, this.progressBar),
       this.progressSummary,
-      h('div', { class: 'list', style: 'margin-top:8px' }, rows),
+      this.progressListEl,
     ], []);
+    this._renderProgressSlice(true);
     this.renderProgressHead();
     this.renderProgressFoot();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (this.view === 'progress') this._renderProgressSlice(false);
+      });
+    }
     return undefined;
+  }
+
+  _renderProgressSlice(force) {
+    if (!this.progressListEl || !this.progressEntries) return;
+    const list = this.progressEntries;
+    const totalH = list.length * PROGRESS_ROW_H;
+    this.progressInnerEl.style.height = `${totalH}px`;
+    const vh = this.progressListEl.clientHeight || DEFAULT_VIEWPORT_H;
+    const maxTop = Math.max(0, totalH - vh);
+    if ((this.progressListEl.scrollTop || 0) > maxTop) this.progressListEl.scrollTop = maxTop;
+    const top = this.progressListEl.scrollTop || 0;
+    const start = Math.max(0, Math.floor(top / PROGRESS_ROW_H) - PROGRESS_OVERSCAN);
+    const end = Math.min(list.length, Math.ceil((top + vh) / PROGRESS_ROW_H) + PROGRESS_OVERSCAN);
+    if (!force && this._progressRange && this._progressRange[0] === start && this._progressRange[1] === end) return;
+    this._progressRange = [start, end];
+    this.progressRowsEl.style.transform = `translateY(${start * PROGRESS_ROW_H}px)`;
+
+    this.rowMap = new Map();
+    const rows = [];
+    for (let i = start; i < end; i++) {
+      const entry = list[i];
+      const badge = h('span', { class: 'badge' });
+      const msg = h('div', { class: 'msg' });
+      const label = entry.type === 'dir' ? `${entry.path}/（空目录）` : entry.path;
+      rows.push(h('div', { class: 'item' }, h('span', { class: 'name', title: label }, label), badge, msg));
+      this.rowMap.set(entry, { badge, msg });
+      this.updateRow(entry);
+    }
+    this.progressRowsEl.replaceChildren(...rows);
   }
 
   updateRow(entry) {
@@ -3666,19 +4104,24 @@ class App {
     refs.badge.className = `badge ${entry.status}`;
     refs.badge.textContent = job ? job.statusLabel(entry.status) : STATUS_LABELS[entry.status] || entry.status;
     refs.msg.textContent = entry.message || '';
+    if (entry.message) refs.msg.setAttribute('title', entry.message);
+    else if (typeof refs.msg.removeAttribute === 'function') refs.msg.removeAttribute('title');
   }
 
   onJobChange(job, entry) {
     if (job !== this.s.job) return;
     if (this.view === 'progress' && entry) this.updateRow(entry);
+    if (!entry) this._footDirty = true;
     if (this._summaryQueued) return;
     this._summaryQueued = true;
     const flush = () => {
       this._summaryQueued = false;
+      const footDirty = this._footDirty;
+      this._footDirty = false;
       this.updateFab();
       if (this.view === 'progress' && this.s.job === job) {
         this.renderProgressHead();
-        if (!entry) this.renderProgressFoot();
+        if (footDirty) this.renderProgressFoot();
       }
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
@@ -3694,7 +4137,7 @@ class App {
     for (const key of ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired', 'pending']) {
       if (c[key]) parts.push(`${job.statusLabel(key)} ${c[key]}`);
     }
-    if (job.dirs.length) parts.push(`空目录 ${job.dirs.filter((d) => d.status === 'success').length}/${job.dirs.length}`);
+    if (job.dirs.length) parts.push(`空目录 ${job.dirsSuccessCount()}/${job.dirs.length}`);
     this.progressSummary.replaceChildren(...parts.map((p) => h('span', {}, p)));
     const stateText = {
       idle: '准备中…',

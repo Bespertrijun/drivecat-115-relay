@@ -179,3 +179,25 @@ test('the share endpoints still reject an empty 2xx body', async () => {
   fakeGM(() => reply(204));
   await assert.rejects(client().meta('aB3k9Xm2Qp7Z'), (e) => e.code === 'bad_response');
 });
+
+test('groupRefreshHandoff: POST with X-Handoff-Token, validates response shape and errors', async () => {
+  const newTok = 'newTok.0123456789abcdef';
+  const calls = fakeGM(() => reply(200, { handoff_token: newTok, expire_at: 1733503600, max_expire_at: 1733586400 }));
+  const relay = client();
+  assert.deepEqual(await relay.groupRefreshHandoff(GID, PID, TOKEN), {
+    handoffToken: newTok, expireAt: 1733503600, maxExpireAt: 1733586400,
+  });
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, `${BASE}/v1/groups/${GID}/posts/${PID}/handoff-refresh`);
+  assert.deepEqual(calls[0].headers, { Accept: 'application/json', 'X-Handoff-Token': TOKEN });
+  assert.equal(calls[0].anonymous, true);
+
+  for (const bad of [{ handoff_token: 'bad token!', expire_at: 10 }, { handoff_token: newTok, expire_at: 0 }, {}]) {
+    fakeGM(() => reply(200, bad));
+    await assert.rejects(relay.groupRefreshHandoff(GID, PID, TOKEN),
+      (e) => e instanceof RelayError && e.code === 'bad_response' && e.scope === 'group');
+  }
+  fakeGM(() => reply(403, { error: 'invalid_handoff_token' }));
+  await assert.rejects(relay.groupRefreshHandoff(GID, PID, TOKEN),
+    (e) => e instanceof RelayError && e.code === 'invalid_handoff_token' && e.scope === 'group');
+});

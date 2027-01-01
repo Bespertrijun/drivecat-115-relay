@@ -9,7 +9,7 @@ const {
 } = require('./dc115');
 const { RelayClient, RelayError, describeRelayError, normalizeRelayBase } = require('./relay');
 const { Api115 } = require('./api115');
-const { ImportJob, STATUS_LABELS, DEFAULTS } = require('./runner');
+const { ImportJob, STATUS_LABELS, DEFAULTS, GROUP_BLOCKING_CODES } = require('./runner');
 const { buildTree, Selection, formatSize } = require('./tree');
 
 const CSS = `
@@ -45,20 +45,23 @@ textarea { resize: vertical; }
 .note { color: #888; font-size: 12px; margin-top: 8px; }
 .info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; color: #444; }
 .info b { font-weight: 600; }
-.tree { border: 1px solid #eee; border-radius: 4px; max-height: 44vh; overflow: auto; padding: 4px 0; }
-.row { display: flex; align-items: center; gap: 6px; padding: 2px 8px; white-space: nowrap; }
+.tree { position: relative; border: 1px solid #eee; border-radius: 4px; max-height: 44vh; overflow: auto; padding: 0; }
+.vinner { position: relative; width: 100%; }
+.vrows { position: absolute; left: 0; right: 0; top: 0; }
+.row { display: flex; align-items: center; gap: 6px; padding: 0 8px; height: 26px; box-sizing: border-box; white-space: nowrap; }
 .row:hover { background: #f5f8ff; }
 .caret { width: 14px; cursor: pointer; color: #888; user-select: none; text-align: center; flex: none; }
-.name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.name { overflow: hidden; text-overflow: ellipsis; flex: 1; white-space: nowrap; }
 .size { color: #888; font-size: 12px; flex: none; }
 .target { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .target input.text { width: 220px; }
 .path { color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 120px; }
 .bar { height: 6px; background: #eee; border-radius: 3px; overflow: hidden; margin: 6px 0 10px; }
 .bar > div { height: 100%; background: #2777f8; width: 0; transition: width .2s; }
-.list { border: 1px solid #eee; border-radius: 4px; max-height: 48vh; overflow: auto; }
-.item { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 8px; border-bottom: 1px solid #f3f3f3; }
-.item .msg { grid-column: 1 / span 2; color: #888; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+.list { position: relative; border: 1px solid #eee; border-radius: 4px; max-height: 48vh; overflow: auto; }
+.item { display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto 1fr; align-items: center; gap: 0 8px;
+  padding: 4px 8px; height: 46px; box-sizing: border-box; border-bottom: 1px solid #f3f3f3; overflow: hidden; }
+.item .msg { grid-column: 1 / span 2; color: #888; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item .msg:empty { display: none; }
 .badge { font-size: 12px; padding: 0 6px; border-radius: 8px; background: #eee; color: #555; white-space: nowrap; }
 .badge.success { background: #e6f4ea; color: #137333; }
@@ -68,6 +71,12 @@ textarea { resize: vertical; }
 .badge.failed { background: #fce8e6; color: #c5221f; }
 .summary { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 `;
+
+const TREE_ROW_H = 26;
+const TREE_OVERSCAN = 16;
+const PROGRESS_ROW_H = 46;
+const PROGRESS_OVERSCAN = 12;
+const DEFAULT_VIEWPORT_H = 480;
 
 const LINK_ERRORS = {
   empty: '请粘贴分享链接',
@@ -161,17 +170,80 @@ class App {
    * @param {()=>string} [deps.getCurrentCid]
    * @param {Api115} [deps.api] 测试时注入
    */
-  constructor({ request, settings, getCurrentCid, api }) {
+  constructor({
+    request, settings, getCurrentCid, api, now, setTimeout: setTimer, clearTimeout: clearTimer, sleep,
+  }) {
     this.request = request;
     this.settings = settings;
     this.getCurrentCid = getCurrentCid || (() => '0');
     this.api = api || new Api115({ request });
+    this.now = now || (() => Date.now());
+    this._setTimeout = setTimer || ((fn, ms) => setTimeout(fn, ms));
+    this._clearTimeout = clearTimer || ((id) => clearTimeout(id));
+    this._sleep = sleep || null;
     this.s = this._fresh();
     this.view = 'input';
     this._summaryQueued = false;
+    this._footDirty = false;
+    this._treeScrollQueued = false;
+    this._progressScrollQueued = false;
+    this._selectRefreshTimer = null;
     // 代号：每次开始 parse / unlock、每次换掉状态都 +1。异步步骤 await 回来后代号变了就放弃，
     // 不把上一个链接的清单 / 密钥写进新链接的状态。
     this._gen = 0;
+  }
+
+  _clearSelectRefreshTimer() {
+    if (this._selectRefreshTimer !== null) {
+      this._clearTimeout(this._selectRefreshTimer);
+      this._selectRefreshTimer = null;
+    }
+  }
+
+  _scheduleSelectHandoffRefresh(retryDelayMs = null) {
+    this._clearSelectRefreshTimer();
+    const s = this.s;
+    const g = s.group;
+    if (!g || !s.relay || s.job || this.view !== 'select') return;
+    if (typeof s.relay.groupRefreshHandoff !== 'function') return;
+    if (g.maxExpireAt && g.expireAt && g.expireAt >= g.maxExpireAt) return;
+    const nowMs = this.now();
+    const targetMs = Number.isSafeInteger(g.expireAt) && g.expireAt > 0
+      ? (g.expireAt - DEFAULTS.handoffRefreshBeforeSec) * 1000
+      : ((g.receivedAt || Math.floor(nowMs / 1000)) + 900) * 1000;
+    const delayMs = retryDelayMs !== null
+      ? retryDelayMs
+      : Math.max(5000, targetMs - nowMs);
+    const gen = this._gen;
+    const timer = this._setTimeout(async () => {
+      this._selectRefreshTimer = null;
+      if (this._gen !== gen || this.s !== s || this.view !== 'select' || s.job) return;
+      try {
+        const res = await s.relay.groupRefreshHandoff(g.groupId, g.postId, g.handoffToken);
+        if (this._gen !== gen || this.s !== s || s.job) return;
+        g.handoffToken = res.handoffToken;
+        g.expireAt = res.expireAt;
+        if (res.maxExpireAt) g.maxExpireAt = res.maxExpireAt;
+        g.selectRefreshFails = 0;
+        this._scheduleSelectHandoffRefresh();
+      } catch (e) {
+        if (this._gen !== gen || this.s !== s || this.view !== 'select' || s.job) return;
+        // 明确不支持（旧 Relay 404/405）或阻断性错误停止保活；瞬时网络/限流抖动做有界重试（60s，最多 5 次）
+        if (e instanceof RelayError) {
+          if ((e.status === 404 && (e.code === 'not_found' || e.code === 'http_404'))
+              || e.status === 405
+              || GROUP_BLOCKING_CODES.has(e.code)) {
+            return;
+          }
+        }
+        g.selectRefreshFails = (g.selectRefreshFails || 0) + 1;
+        if (g.selectRefreshFails <= 5) {
+          this._scheduleSelectHandoffRefresh(60000);
+        }
+      }
+    }, delayMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    this._selectRefreshTimer = timer;
   }
 
   _fresh() {
@@ -179,14 +251,31 @@ class App {
       inputText: '', relayInput: '', needRelay: false, link: null, relay: null, meta: null, keys: null,
       manifest: null, legacy: false, tree: null, selection: null, expanded: new Set(), job: null,
       targetCid: null, verifiedCid: null, starting: false, error: '',
-      // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post}；card 为解密后的帖子卡片
+      // 群组单帖交接：{groupId, postId, handoffToken, encKey, macKey, post, expireAt, maxExpireAt, receivedAt}；card 为解密后的帖子卡片
       group: null, card: null, groupError: '',
     };
   }
 
-  /** 换成新的状态（丢弃当前链接 / 任务），并让进行中的异步步骤作废。 */
+  /** 换成新的状态（丢弃当前链接 / 任务），释放大清单/虚拟滚动引用，并让进行中的异步步骤作废。 */
   _reset(keep = {}) {
+    this._clearSelectRefreshTimer();
     this._gen++;
+    this._treeVisible = null;
+    this._treeRange = null;
+    this.checkRefs = null;
+    this.treeEl = null;
+    this.treeInnerEl = null;
+    this.treeRowsEl = null;
+    this.summaryEl = null;
+    this.progressEntries = null;
+    this._progressRange = null;
+    this.rowMap = null;
+    this.progressListEl = null;
+    this.progressInnerEl = null;
+    this.progressRowsEl = null;
+    this.progressSummary = null;
+    this.progressBar = null;
+    this.progressState = null;
     this.s = { ...this._fresh(), ...keep };
   }
 
@@ -335,6 +424,7 @@ class App {
     s.group = {
       groupId: handoff.group_id, postId: handoff.post_id, handoffToken: handoff.handoff_token,
       encKey: handoff.enc_key, macKey: handoff.mac_key, post: null,
+      receivedAt: Math.floor(this.now() / 1000), expireAt: null, maxExpireAt: null,
     };
     return this.showConfirm('群组帖子秒存', [
       `来自群组网页的单帖秒存，将连接 Relay：${relay.host}，是否继续？`,
@@ -377,6 +467,12 @@ class App {
         seq: count(post.seq), revision: post.revision, onlineSeeders: count(post.online_seeders),
         invalidReports: count(post.invalid_reports),
       };
+      if (Number.isSafeInteger(post.handoff_expire_at) && post.handoff_expire_at > 0) {
+        g.expireAt = post.handoff_expire_at;
+      }
+      if (Number.isSafeInteger(post.handoff_max_expire_at) && post.handoff_max_expire_at > 0) {
+        g.maxExpireAt = post.handoff_max_expire_at;
+      }
       s.card = card;
       s.manifest = manifest;
       return this.showSelect();
@@ -539,7 +635,9 @@ class App {
       if (stale()) return undefined;
       s.keys = keys;
       s.manifest = manifest;
-      s.meta = { ...s.meta, ...share };
+      // P2-3：清单已解密，不再在 s.meta 中保留高达 2 MiB 的 encrypted_manifest 密文
+      const { encrypted_manifest: _dropManifest, ...shareMeta } = share;
+      s.meta = { ...s.meta, ...shareMeta };
       return this.showSelect();
     } catch (e) {
       if (stale()) return undefined;
@@ -589,7 +687,20 @@ class App {
       if (reports) warns.push(h('div', { class: 'warn' }, `有 ${reports} 位群成员反馈这个帖子在 115 上已失效，可能无法秒传。`));
     } else if (s.meta && !s.meta.online) warns.push(h('div', { class: 'warn' }, '分享方当前不在线：需要区间校验的文件会标记为“分享方离线”，稍后可重试。'));
 
-    this.treeEl = h('div', { class: 'tree' });
+    this.treeInnerEl = h('div', { class: 'vinner' });
+    this.treeRowsEl = h('div', { class: 'vrows' });
+    this.treeInnerEl.append(this.treeRowsEl);
+    this.treeEl = h('div', { class: 'tree' }, this.treeInnerEl);
+    this.treeEl.addEventListener('scroll', () => {
+      if (this._treeScrollQueued) return;
+      this._treeScrollQueued = true;
+      const run = () => {
+        this._treeScrollQueued = false;
+        if (this.view === 'select') this._renderTreeSlice(false);
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else run();
+    });
     this.summaryEl = h('span', { class: 'note' });
     this.renderTree();
 
@@ -640,7 +751,14 @@ class App {
       }),
       btn('开始导入', () => this.startJob(cidInput.value.trim()), 'primary'),
     ]);
+    // P0-R6：必须在 setView('select', ...) 之后启动勾选页保活，否则首次从 group 视图进入时会被 view !== 'select' 拦截
+    this._scheduleSelectHandoffRefresh();
     this.updateSelSummary();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (this.view === 'select') this._renderTreeSlice(false);
+      });
+    }
   }
 
   toggleAll(on) {
@@ -649,9 +767,8 @@ class App {
   }
 
   renderTree() {
-    const { tree, selection, expanded } = this.s;
-    this.checkRefs = [];
-    const rows = [];
+    const { tree, expanded } = this.s;
+    const flat = [];
     // 用显式栈做先序遍历（不递归）；子项倒序入栈，出栈顺序就是显示顺序
     const stack = [];
     const pushKids = (node, level) => {
@@ -660,22 +777,51 @@ class App {
     pushKids(tree.root, 0);
     while (stack.length) {
       const [kid, level] = stack.pop();
+      const hasKids = kid.isDir && kid.sorted.length > 0;
+      const isOpen = hasKids && expanded.has(kid.path);
+      flat.push({ kid, level, hasKids, isOpen });
+      if (isOpen) pushKids(kid, level + 1);
+    }
+    this._treeVisible = flat;
+    this._treeRange = null;
+    this._renderTreeSlice(true);
+  }
+
+  _renderTreeSlice(force) {
+    if (!this.treeEl || !this._treeVisible) return;
+    const { selection, expanded } = this.s;
+    const flat = this._treeVisible;
+    const totalH = flat.length * TREE_ROW_H;
+    this.treeInnerEl.style.height = `${totalH}px`;
+    const vh = this.treeEl.clientHeight || DEFAULT_VIEWPORT_H;
+    const maxTop = Math.max(0, totalH - vh);
+    if ((this.treeEl.scrollTop || 0) > maxTop) this.treeEl.scrollTop = maxTop;
+    const top = this.treeEl.scrollTop || 0;
+    const start = Math.max(0, Math.floor(top / TREE_ROW_H) - TREE_OVERSCAN);
+    const end = Math.min(flat.length, Math.ceil((top + vh) / TREE_ROW_H) + TREE_OVERSCAN);
+    if (!force && this._treeRange && this._treeRange[0] === start && this._treeRange[1] === end) return;
+    this._treeRange = [start, end];
+    this.treeRowsEl.style.transform = `translateY(${start * TREE_ROW_H}px)`;
+
+    this.checkRefs = [];
+    const rows = [];
+    for (let i = start; i < end; i++) {
+      const { kid, level, hasKids, isOpen } = flat[i];
       const cb = h('input', { type: 'checkbox' });
       cb.addEventListener('change', () => {
         selection.set(kid, cb.checked);
         this.refreshChecks();
       });
       this.checkRefs.push([kid, cb]);
-      const isOpen = kid.isDir && expanded.has(kid.path);
-      const hasKids = kid.isDir && kid.sorted.length > 0;
       const caret = h('span', { class: 'caret' }, hasKids ? (isOpen ? '▾' : '▸') : '');
       if (hasKids) {
         caret.addEventListener('click', () => {
           if (expanded.has(kid.path)) expanded.delete(kid.path);
           else expanded.add(kid.path);
-          const top = this.treeEl.scrollTop;
+          const curTop = this.treeEl.scrollTop;
           this.renderTree();
-          this.treeEl.scrollTop = top;
+          this.treeEl.scrollTop = Math.min(curTop, Math.max(0, this._treeVisible.length * TREE_ROW_H - (this.treeEl.clientHeight || DEFAULT_VIEWPORT_H)));
+          this._renderTreeSlice(false);
         });
       }
       const label = kid.isDir
@@ -684,9 +830,8 @@ class App {
       rows.push(h('div', { class: 'row', style: `padding-left:${8 + level * 18}px` },
         caret, cb, h('span', { class: 'name', title: kid.path }, label),
         h('span', { class: 'size' }, kid.isDir ? (hasKids ? `${kid.fileCount} 个文件 · ${formatSize(kid.size)}` : '') : formatSize(kid.size))));
-      if (isOpen) pushKids(kid, level + 1);
     }
-    this.treeEl.replaceChildren(...rows);
+    this.treeRowsEl.replaceChildren(...rows);
     this.refreshChecks();
   }
 
@@ -729,20 +874,36 @@ class App {
       }
       if (this.s !== s || this.view !== 'select') return undefined;
     }
+    this._clearSelectRefreshTimer();
     s.targetCid = cid;
     const g = s.group;
     s.job = new ImportJob({
       api: this.api,
       relay: s.legacy ? null : s.relay,
       share: s.legacy || g ? null : { shareId: s.link.share_id, authToken: s.keys.authToken, macKey: s.keys.macKey },
-      group: g ? { groupId: g.groupId, postId: g.postId, handoffToken: g.handoffToken, macKey: g.macKey } : null,
+      group: g ? {
+        groupId: g.groupId,
+        postId: g.postId,
+        handoffToken: g.handoffToken,
+        macKey: g.macKey,
+        expireAt: g.expireAt,
+        maxExpireAt: g.maxExpireAt,
+        receivedAt: g.receivedAt,
+      } : null,
       manifest: s.manifest,
       itemIds: items.map((it) => it.id),
       emptyDirs,
       targetCid: cid,
       options: { intervalMs: this.intervalMs() },
+      now: this.now,
+      ...(this._sleep ? { sleep: this._sleep } : {}),
       onChange: (job, entry) => this.onJobChange(job, entry),
     });
+    // P1-R7：进入进度页前释放完整目录树、选择集、展开集合与原始大清单引用
+    s.tree = null;
+    s.selection = null;
+    s.expanded = new Set();
+    s.manifest = null;
     this.showProgress();
     this.runJob('resume');
     return undefined;
@@ -762,16 +923,31 @@ class App {
   showProgress() {
     const job = this.s.job;
     if (!job) return this.showInput();
+    this._clearSelectRefreshTimer();
+    this._treeVisible = null;
+    this._treeRange = null;
+    this.checkRefs = null;
+    this.treeEl = null;
+    this.treeInnerEl = null;
+    this.treeRowsEl = null;
+    this.summaryEl = null;
+    this.progressEntries = [...job.dirs, ...job.files];
     this.rowMap = new Map();
-    const rows = [];
-    for (const entry of [...job.dirs, ...job.files]) {
-      const badge = h('span', { class: 'badge' });
-      const msg = h('div', { class: 'msg' });
-      const label = entry.type === 'dir' ? `${entry.path}/（空目录）` : entry.path;
-      rows.push(h('div', { class: 'item' }, h('span', { class: 'name', title: label }, label), badge, msg));
-      this.rowMap.set(entry, { badge, msg });
-      this.updateRow(entry);
-    }
+    this._progressRange = null;
+    this.progressInnerEl = h('div', { class: 'vinner' });
+    this.progressRowsEl = h('div', { class: 'vrows' });
+    this.progressInnerEl.append(this.progressRowsEl);
+    this.progressListEl = h('div', { class: 'list', style: 'margin-top:8px' }, this.progressInnerEl);
+    this.progressListEl.addEventListener('scroll', () => {
+      if (this._progressScrollQueued) return;
+      this._progressScrollQueued = true;
+      const run = () => {
+        this._progressScrollQueued = false;
+        if (this.view === 'progress') this._renderProgressSlice(false);
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else run();
+    });
     this.progressSummary = h('div', { class: 'summary' });
     this.progressBar = h('div');
     this.progressState = h('div');
@@ -779,11 +955,46 @@ class App {
       this.progressState,
       h('div', { class: 'bar' }, this.progressBar),
       this.progressSummary,
-      h('div', { class: 'list', style: 'margin-top:8px' }, rows),
+      this.progressListEl,
     ], []);
+    this._renderProgressSlice(true);
     this.renderProgressHead();
     this.renderProgressFoot();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (this.view === 'progress') this._renderProgressSlice(false);
+      });
+    }
     return undefined;
+  }
+
+  _renderProgressSlice(force) {
+    if (!this.progressListEl || !this.progressEntries) return;
+    const list = this.progressEntries;
+    const totalH = list.length * PROGRESS_ROW_H;
+    this.progressInnerEl.style.height = `${totalH}px`;
+    const vh = this.progressListEl.clientHeight || DEFAULT_VIEWPORT_H;
+    const maxTop = Math.max(0, totalH - vh);
+    if ((this.progressListEl.scrollTop || 0) > maxTop) this.progressListEl.scrollTop = maxTop;
+    const top = this.progressListEl.scrollTop || 0;
+    const start = Math.max(0, Math.floor(top / PROGRESS_ROW_H) - PROGRESS_OVERSCAN);
+    const end = Math.min(list.length, Math.ceil((top + vh) / PROGRESS_ROW_H) + PROGRESS_OVERSCAN);
+    if (!force && this._progressRange && this._progressRange[0] === start && this._progressRange[1] === end) return;
+    this._progressRange = [start, end];
+    this.progressRowsEl.style.transform = `translateY(${start * PROGRESS_ROW_H}px)`;
+
+    this.rowMap = new Map();
+    const rows = [];
+    for (let i = start; i < end; i++) {
+      const entry = list[i];
+      const badge = h('span', { class: 'badge' });
+      const msg = h('div', { class: 'msg' });
+      const label = entry.type === 'dir' ? `${entry.path}/（空目录）` : entry.path;
+      rows.push(h('div', { class: 'item' }, h('span', { class: 'name', title: label }, label), badge, msg));
+      this.rowMap.set(entry, { badge, msg });
+      this.updateRow(entry);
+    }
+    this.progressRowsEl.replaceChildren(...rows);
   }
 
   updateRow(entry) {
@@ -793,19 +1004,24 @@ class App {
     refs.badge.className = `badge ${entry.status}`;
     refs.badge.textContent = job ? job.statusLabel(entry.status) : STATUS_LABELS[entry.status] || entry.status;
     refs.msg.textContent = entry.message || '';
+    if (entry.message) refs.msg.setAttribute('title', entry.message);
+    else if (typeof refs.msg.removeAttribute === 'function') refs.msg.removeAttribute('title');
   }
 
   onJobChange(job, entry) {
     if (job !== this.s.job) return;
     if (this.view === 'progress' && entry) this.updateRow(entry);
+    if (!entry) this._footDirty = true;
     if (this._summaryQueued) return;
     this._summaryQueued = true;
     const flush = () => {
       this._summaryQueued = false;
+      const footDirty = this._footDirty;
+      this._footDirty = false;
       this.updateFab();
       if (this.view === 'progress' && this.s.job === job) {
         this.renderProgressHead();
-        if (!entry) this.renderProgressFoot();
+        if (footDirty) this.renderProgressFoot();
       }
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush);
@@ -821,7 +1037,7 @@ class App {
     for (const key of ['success', 'skipped', 'unavailable', 'share_offline', 'failed', 'auth_expired', 'pending']) {
       if (c[key]) parts.push(`${job.statusLabel(key)} ${c[key]}`);
     }
-    if (job.dirs.length) parts.push(`空目录 ${job.dirs.filter((d) => d.status === 'success').length}/${job.dirs.length}`);
+    if (job.dirs.length) parts.push(`空目录 ${job.dirsSuccessCount()}/${job.dirs.length}`);
     this.progressSummary.replaceChildren(...parts.map((p) => h('span', {}, p)));
     const stateText = {
       idle: '准备中…',

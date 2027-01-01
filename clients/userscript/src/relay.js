@@ -78,6 +78,7 @@ function normalizeRelayBase(input) {
 
 const ID12_RE = /^[A-Za-z0-9]{12}$/;
 const SHA1_RE = /^[0-9a-f]{40}$/;
+const HANDOFF_TOKEN_RE = /^[A-Za-z0-9_.-]{1,512}$/;
 const MAX_AVOID = 6; // GROUPS_PROTOCOL.md §9.6：avoid 最多 6 项
 const MAX_PROVIDER_REF = 64;
 
@@ -167,7 +168,7 @@ class RelayClient {
     return data.sha1;
   }
 
-  // ── 群组单帖接口（交接令牌只能访问这三个，GROUPS_PROTOCOL.md §8） ─────────
+  // ── 群组单帖接口（交接令牌只能访问这四个，GROUPS_PROTOCOL.md §8） ─────────
 
   /**
    * GET /v1/groups/{gid}/posts/{pid}：帖子密文与明文元数据（作者、revision、在线保种人数…）。
@@ -211,6 +212,24 @@ class RelayClient {
     await this._call('POST', `${groupPostPath(groupId, postId)}/challenge-feedback`, {
       handoffToken, body: { provider_ref: providerRef }, scope: 'group', empty: true,
     });
+  }
+
+  /**
+   * POST …/posts/{pid}/handoff-refresh（§8.1）：滑动续期交接令牌（单次续 30 分钟，受 24 小时总上限约束）。
+   * @returns {Promise<{handoffToken: string, expireAt: number, maxExpireAt: number|null}>}
+   */
+  async groupRefreshHandoff(groupId, postId, handoffToken) {
+    const data = await this._call('POST', `${groupPostPath(groupId, postId)}/handoff-refresh`, {
+      handoffToken, scope: 'group',
+    });
+    if (typeof data.handoff_token !== 'string' || !HANDOFF_TOKEN_RE.test(data.handoff_token)) {
+      throw new RelayError(200, 'bad_response', '续期响应缺少合法的 handoff_token', 'group');
+    }
+    if (!Number.isSafeInteger(data.expire_at) || data.expire_at < 1) {
+      throw new RelayError(200, 'bad_response', '续期响应缺少合法的 expire_at', 'group');
+    }
+    const maxExpireAt = Number.isSafeInteger(data.max_expire_at) && data.max_expire_at >= 1 ? data.max_expire_at : null;
+    return { handoffToken: data.handoff_token, expireAt: data.expire_at, maxExpireAt };
   }
 }
 

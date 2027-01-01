@@ -3,7 +3,10 @@
 // 叶子 = 文件，或没有任何子项的空目录；目录节点的勾选状态由叶子推导（全选 / 部分 / 未选）。
 
 function newDir(name, path, parent) {
-  return { name, path, parent, isDir: true, children: new Map(), leaves: [], selCount: 0, selSize: 0, size: 0, fileCount: 0 };
+  return {
+    name, path, parent, isDir: true, children: new Map(), leaves: [],
+    selCount: 0, selFiles: 0, selDirs: 0, selSize: 0, size: 0, fileCount: 0,
+  };
 }
 
 /** 建树（全程迭代、不递归：即便是没校验过的超深路径也不会爆栈）。 */
@@ -86,9 +89,13 @@ class Selection {
     leaf.selected = on;
     const delta = on ? 1 : -1;
     const size = leaf.isDir ? 0 : leaf.size;
-    // 空目录叶子本身也是目录节点：它的 selCount 计入自己
+    const dFiles = leaf.isDir ? 0 : delta;
+    const dDirs = leaf.isDir ? delta : 0;
+    // 空目录叶子本身也是目录节点：它的 selCount / selDirs 计入自己
     for (let n = leaf.isDir ? leaf : leaf.parent; n; n = n.parent) {
       n.selCount += delta;
+      n.selFiles += dFiles;
+      n.selDirs += dDirs;
       n.selSize += delta * size;
     }
   }
@@ -122,8 +129,8 @@ class Selection {
   }
 
   summary() {
-    const items = this.selectedItems();
-    return { files: items.length, size: items.reduce((s, it) => s + it.size, 0), dirs: this.selectedEmptyDirs().length };
+    const r = this.tree.root;
+    return { files: r.selFiles, size: r.selSize, dirs: r.selDirs };
   }
 }
 

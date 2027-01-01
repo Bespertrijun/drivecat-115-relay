@@ -71,8 +71,9 @@ const (
 const (
 	groupMetaBodyLimit = 128 << 10 // POST /v1/groups and PATCH /v1/groups/{gid}
 	maxActiveInvites   = 200
-	handoffTTL         = 30 * 60 // seconds
-	bindCodeTTL        = 10 * 60 // seconds
+	handoffTTL         = 30 * 60      // seconds (sliding window per issue/refresh)
+	handoffMaxTTL      = 24 * 60 * 60 // seconds (immutable hard ceiling for sliding renewal)
+	bindCodeTTL        = 10 * 60      // seconds
 	commandTimeout     = 15 * time.Second
 	commandsPerMinute  = 30
 	maxAvoidRefs       = 6
@@ -386,8 +387,10 @@ func (g *groupAPI) createAllowed(w http.ResponseWriter, r *http.Request) bool {
 
 // groupCaller is an authenticated request: the group and the calling member.
 type groupCaller struct {
-	group  *store.Group
-	member *store.Member
+	group         *store.Group
+	member        *store.Member
+	handoffExp    int64
+	handoffMaxExp int64
 }
 
 func (c *groupCaller) isOwner() bool { return c.member.Role == store.RoleOwner }
@@ -499,7 +502,7 @@ func (g *groupAPI) authPostAccess(w http.ResponseWriter, r *http.Request) (*grou
 	if !ok || g.lockedOut(w, r, grp.ID) {
 		return nil, false
 	}
-	mid, authentic, valid := g.verifyHandoff(tok, grp.ID, r.PathValue("pid"), g.s.now().Unix())
+	mid, exp, maxExp, authentic, valid := g.verifyHandoff(tok, grp.ID, r.PathValue("pid"), g.s.now().Unix())
 	if !authentic {
 		// Forged / malformed token: counts towards the (gid, IP) lockout.
 		g.authFailed(w, r, grp.ID, errInvalidHandoff)
@@ -523,7 +526,7 @@ func (g *groupAPI) authPostAccess(w http.ResponseWriter, r *http.Request) (*grou
 		writeError(w, http.StatusForbidden, errInvalidHandoff, "")
 		return nil, false
 	}
-	return &groupCaller{group: grp, member: m}, true
+	return &groupCaller{group: grp, member: m, handoffExp: exp, handoffMaxExp: maxExp}, true
 }
 
 func (g *groupAPI) touch(ctx context.Context, m *store.Member) {
@@ -535,10 +538,11 @@ func (g *groupAPI) touch(ctx context.Context, m *store.Member) {
 // ---- handoff_token (GROUPS_PROTOCOL.md §8.1) ----
 
 type handoffPayload struct {
-	G   string `json:"g"`
-	P   string `json:"p"`
-	M   string `json:"m"`
-	Exp int64  `json:"exp"`
+	G      string `json:"g"`
+	P      string `json:"p"`
+	M      string `json:"m"`
+	Exp    int64  `json:"exp"`
+	MaxExp int64  `json:"max_exp,omitempty"`
 }
 
 func (g *groupAPI) tokenMAC(payload []byte) []byte {
@@ -547,36 +551,46 @@ func (g *groupAPI) tokenMAC(payload []byte) []byte {
 	return m.Sum(nil)
 }
 
-// signHandoff issues a stateless single-post token for member mid.
-func (g *groupAPI) signHandoff(gid, pid, mid string, exp int64) string {
-	payload, _ := json.Marshal(handoffPayload{G: gid, P: pid, M: mid, Exp: exp})
+// signHandoff issues a stateless single-post token for member mid. When
+// maxExp > 0, the token may be sliding-renewed via handoff-refresh up to
+// maxExp (immutable ceiling); maxExp == 0 emits the legacy 4-field payload.
+func (g *groupAPI) signHandoff(gid, pid, mid string, exp, maxExp int64) string {
+	payload, _ := json.Marshal(handoffPayload{G: gid, P: pid, M: mid, Exp: exp, MaxExp: maxExp})
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + hex.EncodeToString(g.tokenMAC(payload))
 }
 
 // verifyHandoff checks format and HMAC (constant time) — authentic — and
-// then expiry and the path ids — valid — returning the member id. The
-// caller still checks the member is active.
-func (g *groupAPI) verifyHandoff(tok, gid, pid string, now int64) (mid string, authentic, valid bool) {
+// then expiry, hard ceiling and the path ids — valid — returning the member
+// id, current exp and effective max_exp. The caller still checks the member is active.
+func (g *groupAPI) verifyHandoff(tok, gid, pid string, now int64) (mid string, exp, maxExp int64, authentic, valid bool) {
 	if len(tok) > maxHandoffToken {
-		return "", false, false
+		return "", 0, 0, false, false
 	}
 	payloadB64, macHex, found := strings.Cut(tok, ".")
 	if !found || !isLowerHex(macHex, 64) {
-		return "", false, false
+		return "", 0, 0, false, false
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(payloadB64)
 	if err != nil {
-		return "", false, false
+		return "", 0, 0, false, false
 	}
 	got, _ := hex.DecodeString(macHex)
 	if !hmac.Equal(got, g.tokenMAC(payload)) {
-		return "", false, false
+		return "", 0, 0, false, false
 	}
 	var p handoffPayload
 	if json.Unmarshal(payload, &p) != nil || p.Exp <= now || p.G != gid || p.P != pid || !validShareID(p.M) {
-		return "", true, false
+		return "", 0, 0, true, false
 	}
-	return p.M, true, true
+	effMax := p.MaxExp
+	if effMax == 0 {
+		// Legacy tokens without max_exp cannot be extended beyond exp.
+		effMax = p.Exp
+	}
+	if effMax <= now || p.Exp > effMax {
+		return "", 0, 0, true, false
+	}
+	return p.M, p.Exp, effMax, true, true
 }
 
 // ---- store errors ----

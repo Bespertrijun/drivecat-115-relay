@@ -17,7 +17,7 @@ import * as g from './dc115g.mjs';
 import * as st from './group_state.mjs';
 import { GroupApi, ApiError, errorMessage } from './group_api.mjs';
 import * as view from './group_view.mjs';
-import { renderTree } from './tree_view.mjs';
+import { mountVirtualTree } from './tree_view.mjs';
 import { createPanels } from './group_panels.mjs';
 
 // §2: erase the fragment first (group_early.js already ran synchronously in <head>;
@@ -80,7 +80,7 @@ const state = {
   info: null, profile: null, profileState: 'ok',
   posts: new Map(), views: new Map(), postKeys: new Map(), online: new Map(), sinceVer: 0, dropped: 0, stalled: false,
   members: [], profileCache: new Map(), memberProfiles: new Map(), nicks: new Map(), me: null,
-  tab: 'posts', detailPid: null, detail: null, detailSeq: 0, handoffTimer: null,
+  tab: 'posts', detailPid: null, detail: null, detailSeq: 0, treeCtrl: null, handoffTimer: null,
   poller: null, pendingPoller: null, ended: false, busy: false, noticeTimer: null,
 };
 
@@ -142,6 +142,10 @@ function stopAll() {
   state.poller = null;
   state.pendingPoller = null;
   clearHandoff();
+  if (state.treeCtrl) {
+    state.treeCtrl.destroy();
+    state.treeCtrl = null;
+  }
   state.detailPid = null;
   state.detail = null;
   state.detailSeq++;
@@ -507,9 +511,9 @@ async function openPost(pid, push) {
     if (state.views.has(pid)) state.views.set(pid, { post, card, state: 'ok' });
     view.renderPostDetail(detailIds(), { post, card, seeders, authorName: view.nickLabel(state.nicks, post.author_member_id) });
     $('d-report').textContent = post.my_report ? '撤回失效反馈' : '反馈失效';
-    $('tree').replaceChildren(...renderTree(dc.buildTree(manifest), false));
     $('detail-body').hidden = false;
     $('tree-card').hidden = false;
+    state.treeCtrl = mountVirtualTree($('tree'), dc.buildTree(manifest), manifest.items.length <= 300);
   } catch (e) {
     if (seq !== state.detailSeq) return;
     if (isTerminal(e)) {
@@ -525,6 +529,10 @@ async function openPost(pid, push) {
 function closeDetail(push) {
   if (push && state.detailPid) window.history.pushState(null, '', g.groupPath(state.gid));
   clearHandoff();
+  if (state.treeCtrl) {
+    state.treeCtrl.destroy();
+    state.treeCtrl = null;
+  }
   state.detailPid = null;
   state.detail = null;
   state.detailSeq++;
@@ -652,8 +660,8 @@ function bind() {
   }
   // Opening the link once is enough; the hand-off keys do not stay on the page.
   $('handoff-link').addEventListener('click', () => setTimeout(clearHandoff, 0));
-  $('expand-all').addEventListener('click', () => { for (const d of $('tree').querySelectorAll('details')) d.open = true; });
-  $('collapse-all').addEventListener('click', () => { for (const d of $('tree').querySelectorAll('details')) d.open = false; });
+  $('expand-all').addEventListener('click', () => { if (state.treeCtrl) state.treeCtrl.expandAll(); });
+  $('collapse-all').addEventListener('click', () => { if (state.treeCtrl) state.treeCtrl.collapseAll(); });
   window.addEventListener('popstate', () => {
     if (!state.cred || state.ended || !state.poller) return;
     const r = st.parsePageRoute(window.location.pathname, window.location.search, '');
