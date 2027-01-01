@@ -102,6 +102,14 @@ class Fake115 {
       ? { cid: n.id, pid: n.pid, n: n.name }
       : { fid: n.id, cid: n.pid, n: n.name, s: String(n.size), sha: n.sha1, pc: `pc${n.id}` }));
     const path = [{ cid: '0', name: '根目录' }];
+    if (cid !== '0') {
+      const chain = [];
+      for (let cur = this.nodes.get(cid); cur && cur.id !== '0'; cur = this.nodes.get(cur.pid)) {
+        chain.push({ cid: cur.id, name: cur.name });
+      }
+      chain.reverse();
+      path.push(...chain);
+    }
     return json(200, {
       state: true, cid: cid === '0' ? 0 : cid, count: all.length, offset, data: all.slice(offset, offset + limit), path,
     });

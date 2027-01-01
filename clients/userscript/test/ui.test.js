@@ -63,11 +63,15 @@ function gated(request) {
   return { wrapped, hold };
 }
 
-async function setup({ pwd = '', relayInLink = true, store = {}, manifest: customManifest = null, cid = '0' } = {}) {
+async function setup({
+  pwd = '', relayInLink = true, store = {}, manifest: customManifest = null, cid = '0', loggedIn = true,
+  now = () => Date.now(), isPortalPage = () => false, enterPortal = null, cidPollMs = 0,
+} = {}) {
   globalThis.document = createDocument();
   const keys = await deriveKeys(RAW_K, pwd);
   const manifest = customManifest || { v: 1, title: '测试分享', created_at: 1, items, empty_dirs: [] };
   const fake = new Fake115();
+  fake.loggedIn = loggedIn;
   const relay = new FakeRelay({
     base: BASE, shareId: SHARE_ID, authToken: keys.authToken, macKey: keys.macKey, now: () => Date.now(),
     encryptedManifest: encryptManifest(keys.encKey, manifest), hasPwd: !!pwd,
@@ -76,15 +80,29 @@ async function setup({ pwd = '', relayInLink = true, store = {}, manifest: custo
   const gate = gated(base);
   const request = gate.wrapped;
   const settings = { intervalMs: 0, ...store };
+  let curCid = cid;
   const app = new App({
     request,
-    settings: { get: (k, d) => (k in settings ? settings[k] : d), set: (k, v) => { settings[k] = v; } },
-    getCurrentCid: () => cid,
+    settings: {
+      get: (k, d) => (k in settings ? settings[k] : d),
+      set: (k, v) => {
+        if (v === null || v === undefined) delete settings[k];
+        else settings[k] = v;
+      },
+    },
+    getCurrentCid: () => curCid,
     api: new Api115({ request, eccFactory: IDENTITY_ECC }),
+    now,
+    isPortalPage,
+    enterPortal,
+    cidPollMs,
   });
   app.mount();
   const link = relayInLink ? `${BASE}/s/${SHARE_ID}#k=${KEY}` : `dc115://${SHARE_ID}#${KEY}`;
-  return { app, fake, relay, keys, settings, link, root: app.host, log, hold: gate.hold };
+  return {
+    app, fake, relay, keys, settings, link, root: app.host, log, hold: gate.hold, request,
+    setCid: (next) => { curCid = String(next); },
+  };
 }
 
 const LEGACY = `115://legacy/b.mkv|100|${'A'.repeat(40)}`;
@@ -236,10 +254,11 @@ test('#dc115= link from a web page: relay host is confirmed before any request',
   await t.app.open({ text: t.link, auto: true, fromHash: true });
   assert.equal(t.app.view, 'confirm');
   assert.match(t.app.bodyEl.textContent, /来自网页的分享链接，将连接 Relay：relay\.test，是否继续？/);
-  assert.equal(t.log.length, 0);
+  assert.equal(t.relay.calls.length, 0);
+  assert.deepEqual(t.log.map((r) => r.url), ['https://proapi.115.com/app/uploadinfo']);
   button(t.app.footEl, '继续').click();
   await until(() => t.app.view === 'select');
-  assert.ok(t.log.length > 0);
+  assert.ok(t.relay.calls.length > 0);
 
   // 取消：回到输入页，链接留在输入框里，不发任何请求
   const t2 = await setup();
@@ -247,24 +266,24 @@ test('#dc115= link from a web page: relay host is confirmed before any request',
   button(t2.app.footEl, '取消').click();
   assert.equal(t2.app.view, 'input');
   assert.equal(findAll(t2.app.bodyEl, (n) => n.tagName === 'TEXTAREA')[0].value, t2.link);
-  assert.equal(t2.log.length, 0);
+  assert.equal(t2.relay.calls.length, 0);
   // 关掉对话框再打开：确认被放弃，不会自动连接
   await t2.app.open({ text: t2.link, auto: true, fromHash: true });
   t2.app.close();
-  t2.app.open();
+  await t2.app.open();
   assert.equal(t2.app.view, 'input');
-  assert.equal(t2.log.length, 0);
+  assert.equal(t2.relay.calls.length, 0);
 
   // 不会发请求的链接（旧格式）不需要确认
   const t3 = await setup();
   await t3.app.open({ text: LEGACY, auto: true, fromHash: true });
   assert.equal(t3.app.view, 'select');
-  assert.equal(t3.log.length, 0);
+  assert.equal(t3.relay.calls.length, 0);
   // dc115:// 没带 Relay 时用设置里的默认 Relay，同样先确认
   const t4 = await setup({ relayInLink: false, store: { relayUrl: 'https://my.relay:8443' } });
   await t4.app.open({ text: t4.link, auto: true, fromHash: true });
   assert.match(t4.app.bodyEl.textContent, /将连接 Relay：my\.relay:8443/);
-  assert.equal(t4.log.length, 0);
+  assert.equal(t4.relay.calls.length, 0);
 });
 
 test('a new link does not silently drop an unfinished job', async () => {
@@ -436,4 +455,335 @@ test('large manifest (5,005 files) virtualizes both select tree and progress lis
   const progRowsScrolled = findAll(t.app.progressListEl, (n) => n.className === 'item');
   assert.ok(progRowsScrolled.length > 0 && progRowsScrolled.length < 100);
   assert.ok(progRowsScrolled.every((r) => findAll(r, (n) => n.className.startsWith('badge'))[0].textContent === '成功'));
+});
+
+test('logged-out #dc115= handoff keeps overlay hidden, shows non-blocking notice, and resumes after login', async () => {
+  let clock = 1_700_000_000_000;
+  const t = await setup({ loggedIn: false, now: () => clock });
+  await t.app.open({ text: t.link, auto: true, fromHash: true });
+  assert.equal(t.app.overlay.hidden, true);
+  assert.equal(t.app.noticeEl.hidden, false);
+  assert.equal(t.app.fab.textContent, '待登录后导入');
+  assert.equal(t.relay.calls.length, 0);
+  assert.deepEqual(t.log.map((r) => r.url), ['https://proapi.115.com/app/uploadinfo']);
+  assert.match(t.app.noticeEl.textContent, /请先登录 115 网页版/);
+  assert.match(t.app.noticeEl.textContent, /来自 relay\.test 的分享链接/);
+  assert.doesNotMatch(t.app.noticeEl.textContent, new RegExp(KEY));
+  assert.equal(t.settings.pendingHandoff.kind, 'link');
+  assert.equal(t.settings.pendingHandoff.value, t.link);
+
+  // 尚未登录时点击「我已登录，继续」：保持非阻塞提示并给出内联反馈
+  button(t.app.noticeFootEl, '我已登录，继续').click();
+  await until(() => /尚未检测到 115 登录/.test(t.app.noticeBodyEl.textContent));
+  assert.equal(t.app.overlay.hidden, true);
+  assert.equal(t.app.noticeEl.hidden, false);
+  assert.equal(t.relay.calls.length, 0);
+
+  // 登录后点击「我已登录，继续」：清除暂存、隐藏提示、打开 Relay 确认弹窗（此时仍不向 Relay 发请求）
+  t.fake.loggedIn = true;
+  button(t.app.noticeFootEl, '我已登录，继续').click();
+  await until(() => t.app.overlay.hidden === false && t.app.view === 'confirm');
+  assert.equal(t.app.noticeEl.hidden, true);
+  assert.equal(t.app.fab.textContent, '秒传导入');
+  assert.equal(t.settings.pendingHandoff, undefined);
+  assert.equal(t.relay.calls.length, 0);
+});
+
+test('logged-out #dc115= survives page reload after login and is consumed once', async () => {
+  let clock = 1_700_000_000_000;
+  const t = await setup({ loggedIn: false, now: () => clock });
+  await t.app.open({ text: t.link, auto: true, fromHash: true });
+  assert.ok(t.settings.pendingHandoff);
+
+  // 模拟 115 扫码登录成功后刷新页面：重建 App 并调用 resumePendingHandoff()
+  t.fake.loggedIn = true;
+  clock += 30_000;
+  const settingsApi = {
+    get: (k, d) => (k in t.settings ? t.settings[k] : d),
+    set: (k, v) => {
+      if (v === null || v === undefined) delete t.settings[k];
+      else t.settings[k] = v;
+    },
+  };
+  const reloaded = new App({
+    request: t.request,
+    settings: settingsApi,
+    getCurrentCid: () => '0',
+    api: new Api115({ request: t.request, eccFactory: IDENTITY_ECC }),
+    now: () => clock,
+  });
+  reloaded.mount();
+  await reloaded.resumePendingHandoff();
+  assert.equal(reloaded.overlay.hidden, false);
+  assert.equal(reloaded.view, 'confirm');
+  assert.equal(t.settings.pendingHandoff, undefined);
+  assert.equal(t.relay.calls.length, 0);
+
+  button(reloaded.footEl, '继续').click();
+  await until(() => reloaded.view === 'select');
+  button(reloaded.footEl, '开始导入').click();
+  await until(() => reloaded.s.job && reloaded.s.job.state === 'done');
+
+  // 已经被消费一次：再次 resumePendingHandoff() 不做任何事也不发请求
+  const before = t.log.length;
+  await reloaded.resumePendingHandoff();
+  assert.equal(t.log.length, before);
+  await new Promise((r) => setTimeout(r, 40));
+});
+
+test('expired or malformed pendingHandoff is wiped with zero requests', async () => {
+  const { PENDING_HANDOFF_TTL_MS } = require('../src/ui');
+  let clock = 1_700_000_000_000;
+  const t = await setup({ loggedIn: true, now: () => clock });
+  await t.app.open({ text: t.link, auto: true, fromHash: true }); // logged in: does not write pendingHandoff
+  assert.equal(t.settings.pendingHandoff, undefined);
+
+  // 过期记录
+  t.settings.pendingHandoff = { v: 1, id: 'old1', kind: 'link', value: t.link, savedAt: clock - PENDING_HANDOFF_TTL_MS - 1 };
+  const before = t.log.length;
+  await t.app.resumePendingHandoff();
+  assert.equal(t.settings.pendingHandoff, undefined);
+  assert.equal(t.log.length, before);
+
+  // 损坏记录
+  t.settings.pendingHandoff = { v: 2, id: '', kind: 'bad', value: 123, savedAt: clock };
+  await t.app.resumePendingHandoff();
+  assert.equal(t.settings.pendingHandoff, undefined);
+  assert.equal(t.log.length, before);
+});
+
+test('dismissLoginNotice and multi-tab id checks do not clobber newer handoff', async () => {
+  const t = await setup({ loggedIn: false });
+  await t.app.open({ text: t.link, auto: true, fromHash: true });
+  const oldId = t.settings.pendingHandoff.id;
+
+  // 另一个标签页写入了新的 pendingHandoff
+  t.settings.pendingHandoff = { v: 1, id: 'newer_tab_id', kind: 'link', value: t.link, savedAt: Date.now() };
+  t.app.dismissLoginNotice();
+  assert.equal(t.app.noticeEl.hidden, true);
+  assert.equal(t.app.fab.textContent, '秒传导入');
+  assert.equal(t.settings.pendingHandoff.id, 'newer_tab_id'); // 没有被旧标签页误删
+
+  // 正常同标签页取消：删除匹配 id 的暂存
+  await t.app.open({ text: t.link, auto: true, fromHash: true });
+  assert.notEqual(t.settings.pendingHandoff.id, oldId);
+  button(t.app.noticeFootEl, '取消').click();
+  assert.equal(t.app.noticeEl.hidden, true);
+  assert.equal(t.settings.pendingHandoff, undefined);
+
+  // checkPendingLogin({ silent: true }) 在暂存已被另一标签页消费时自动关闭提示
+  await t.app.open({ text: t.link, auto: true, fromHash: true });
+  assert.equal(t.app.noticeEl.hidden, false);
+  delete t.settings.pendingHandoff;
+  await t.app.checkPendingLogin({ silent: true });
+  assert.equal(t.app.noticeEl.hidden, true);
+});
+
+test('logged-out invalid link, uploadinfo error, manual FAB, standalone settings, and login-check race', async () => {
+  // 1. 未登录时传入无效链接：显示非阻塞「无法打开链接」，不写入 pendingHandoff
+  const t = await setup({ loggedIn: false });
+  await t.app.open({ text: `${BASE}/s/${SHARE_ID}`, auto: true, fromHash: true });
+  assert.equal(t.app.overlay.hidden, true);
+  assert.equal(t.app.noticeEl.hidden, false);
+  assert.match(t.app.noticeEl.textContent, /无法打开链接/);
+  assert.match(t.app.noticeEl.textContent, /链接不完整/);
+  assert.equal(t.settings.pendingHandoff, undefined);
+
+  // 2. uploadinfo 网络/HTTP 错误：显示「无法确认 115 登录状态」，可「仍要打开」
+  const tErr = await setup({ loggedIn: false });
+  tErr.app.api.login = async () => { throw new (require('../src/api115').Api115Error)('network fail', { kind: 'network' }); };
+  await tErr.app.open({ text: tErr.link, auto: true, fromHash: true });
+  assert.equal(tErr.app.overlay.hidden, true);
+  assert.match(tErr.app.noticeEl.textContent, /无法确认 115 登录状态/);
+  assert.match(tErr.app.noticeEl.textContent, /network fail/);
+  button(tErr.app.noticeFootEl, '仍要打开').click();
+  assert.equal(tErr.app.overlay.hidden, false);
+  assert.equal(tErr.app.view, 'confirm');
+  assert.equal(tErr.settings.pendingHandoff, undefined);
+
+  // 3. 未登录时点浮动按钮 open() + 打开独立设置返回后不覆盖登录页
+  const tMan = await setup({ loggedIn: false });
+  await tMan.app.open();
+  assert.equal(tMan.app.overlay.hidden, true);
+  assert.equal(tMan.app.noticeEl.hidden, false);
+  assert.equal(tMan.app.fab.textContent, '秒传导入');
+  assert.match(tMan.app.noticeEl.textContent, /请先登录 115 网页版/);
+
+  tMan.app.open({ view: 'settings' });
+  assert.equal(tMan.app.overlay.hidden, false);
+  assert.equal(tMan.app.view, 'settings');
+  button(tMan.app.footEl, '返回').click();
+  assert.equal(tMan.app.overlay.hidden, true);
+  assert.equal(tMan.app.noticeEl.hidden, false);
+
+  tMan.fake.loggedIn = true;
+  button(tMan.app.noticeFootEl, '我已登录').click();
+  await until(() => tMan.app.overlay.hidden === false && tMan.app.view === 'input');
+  assert.equal(tMan.app.noticeEl.hidden, true);
+
+  // 4. 在途 uploadinfo 检查被第二次 open() / dismissLoginNotice() 作废
+  const tRace = await setup({ loggedIn: true });
+  const gate = tRace.hold((req) => req.url.includes('uploadinfo'));
+  const first = tRace.app.open({ text: tRace.link, auto: true, fromHash: true });
+  await until(() => gate.hit);
+  tRace.fake.loggedIn = true;
+  await tRace.app.open({ text: LEGACY, auto: true });
+  assert.equal(tRace.app.view, 'select');
+  gate.release();
+  await first;
+  assert.equal(tRace.app.view, 'select');
+  assert.equal(tRace.app.s.legacy, true);
+});
+
+test('logged-in portal page holds handoff and manual FAB in non-blocking notice until entering wangpan', async () => {
+  let portal = true;
+  let entered = 0;
+  const clock = 1_700_000_000_000;
+  const t = await setup({
+    loggedIn: true,
+    now: () => clock,
+    isPortalPage: () => portal,
+    enterPortal: () => { entered++; },
+  });
+  await t.app.open({ text: t.link, auto: true, fromHash: true });
+  assert.equal(t.app.overlay.hidden, true);
+  assert.equal(t.app.noticeEl.hidden, false);
+  assert.match(t.app.noticeEl.textContent, /请先进入 115 网盘页面/);
+  assert.match(t.app.noticeEl.textContent, /来自 relay\.test 的分享链接/);
+  assert.equal(t.settings.pendingHandoff.kind, 'link');
+  assert.equal(t.relay.calls.length, 0);
+
+  button(t.app.noticeFootEl, '进入115生活').click();
+  assert.equal(entered, 1);
+
+  // 进入网盘页面后刷新恢复：消费暂存并打开确认弹窗
+  portal = false;
+  const settingsApi = {
+    get: (k, d) => (k in t.settings ? t.settings[k] : d),
+    set: (k, v) => {
+      if (v === null || v === undefined) delete t.settings[k];
+      else t.settings[k] = v;
+    },
+  };
+  const inside = new App({
+    request: t.request,
+    settings: settingsApi,
+    getCurrentCid: () => '0',
+    api: new Api115({ request: t.request, eccFactory: IDENTITY_ECC }),
+    now: () => clock + 3000,
+    isPortalPage: () => false,
+    cidPollMs: 0,
+  });
+  inside.mount();
+  await inside.resumePendingHandoff();
+  assert.equal(inside.overlay.hidden, false);
+  assert.equal(inside.view, 'confirm');
+  assert.equal(t.settings.pendingHandoff, undefined);
+
+  // 在入口页直接点击浮动按钮 open() 也保持非阻塞提示
+  portal = true;
+  const tMan = await setup({ loggedIn: true, isPortalPage: () => portal, enterPortal: () => { entered++; } });
+  await tMan.app.open();
+  assert.equal(tMan.app.overlay.hidden, true);
+  assert.equal(tMan.app.noticeEl.hidden, false);
+  assert.match(tMan.app.noticeEl.textContent, /请先进入 115 网盘页面/);
+});
+
+test('syncPageCid follows 115 web folder navigation, pauses after manual edit, and resumes via 当前目录', async () => {
+  const t = await setup();
+  const d1 = t.fake.addDir('0', 'Movies');
+  const d2 = t.fake.addDir(d1, '4K');
+  await t.app.open({ text: t.link, auto: true });
+  assert.equal(t.app.view, 'select');
+  const cidInput = () => findAll(t.app.bodyEl, (n) => n.tagName === 'INPUT' && n.attrs.inputmode === 'numeric')[0];
+  assert.equal(cidInput().value, '0');
+  assert.match(t.app.bodyEl.textContent, /随网页目录同步/);
+
+  // 用户在 115 网页里打开 Movies -> 自动同步
+  t.setCid(d1);
+  t.app.syncPageCid();
+  await until(() => cidInput().value === d1 && /根目录\/Movies/.test(t.app.bodyEl.textContent));
+
+  // 手动输入 cid 后停止随网页自动覆盖
+  cidInput().value = '0';
+  cidInput().dispatch('change');
+  assert.match(t.app.bodyEl.textContent, /已手动选定/);
+  t.setCid(d2);
+  t.app.syncPageCid();
+  assert.equal(cidInput().value, '0');
+
+  // 点击「当前目录」重新同步并恢复跟随
+  button(t.app.bodyEl, '当前目录').click();
+  await until(() => cidInput().value === d2 && /根目录\/Movies\/4K/.test(t.app.bodyEl.textContent));
+  assert.match(t.app.bodyEl.textContent, /随网页目录同步/);
+});
+
+test('built-in folder picker browses subfolders, handles errors/retry, jumps to web dir, and imports into chosen folder', async () => {
+  const t = await setup({ cid: '0' });
+  const dAlpha = t.fake.addDir('0', 'Alpha');
+  const dBeta = t.fake.addDir('0', 'Beta');
+  const dSub = t.fake.addDir(dAlpha, 'Season 1');
+  t.fake.addFile(dAlpha, 'ignore.txt', 'f'.repeat(40), 10);
+  await t.app.open({ text: t.link, auto: true });
+
+  // 取消勾选 E02 以便验证从 picker 返回时勾选状态保持不变
+  const rows = findAll(t.app.bodyEl, (n) => n.className === 'row');
+  const e02Cb = findAll(rows.find((r) => r.textContent.includes('E02.mkv')), (n) => n.tagName === 'INPUT')[0];
+  e02Cb.checked = false;
+  e02Cb.dispatch('change');
+  assert.match(t.app.summaryEl.textContent, /已选 2 个文件/);
+
+  button(t.app.bodyEl, '选择目录').click();
+  await until(() => t.app.view === 'picker' && findAll(t.app.bodyEl, (n) => n.className === 'picker-row').length === 2);
+  const pickerRows = () => findAll(t.app.bodyEl, (n) => n.className === 'picker-row');
+  assert.deepEqual(pickerRows().map((r) => r.textContent), ['Alpha', 'Beta']);
+
+  // 进入 Alpha -> Season 1
+  pickerRows()[0].click();
+  await until(() => findAll(t.app.bodyEl, (n) => n.className === 'picker-row').length === 1 && pickerRows()[0].textContent === 'Season 1');
+  pickerRows()[0].click();
+  await until(() => /该目录下没有子文件夹/.test(t.app.bodyEl.textContent));
+  const crumbs = () => findAll(t.app.bodyEl, (n) => n.className.split(' ').includes('crumb'));
+  assert.deepEqual(crumbs().map((c) => c.textContent), ['根目录', 'Alpha', 'Season 1']);
+
+  // 网页当前目录跳转
+  t.setCid(dBeta);
+  button(t.app.footEl, '网页当前目录').click();
+  await until(() => crumbs().at(-1).textContent === 'Beta');
+
+  // 回到 Alpha/Season 1 并点「保存到此目录」
+  button(t.app.bodyEl, '根目录').click();
+  await until(() => pickerRows().length === 2);
+  pickerRows()[0].click();
+  await until(() => pickerRows().length === 1 && pickerRows()[0].textContent === 'Season 1');
+  pickerRows()[0].click();
+  await until(() => crumbs().at(-1).textContent === 'Season 1');
+
+  button(t.app.footEl, '保存到此目录').click();
+  assert.equal(t.app.view, 'select');
+  await until(() => /根目录\/Alpha\/Season 1/.test(t.app.bodyEl.textContent));
+  assert.match(t.app.bodyEl.textContent, /已手动选定/);
+  assert.match(t.app.summaryEl.textContent, /已选 2 个文件/);
+  // 验证手动选定后网页切换目录不会覆盖目标目录
+  t.setCid('0');
+  t.app.syncPageCid();
+  assert.equal(t.app.s.targetCid, dSub);
+
+  button(t.app.footEl, '开始导入').click();
+  await until(() => t.app.s.job && t.app.s.job.state === 'done');
+  assert.ok(t.fake.findPath('Alpha/Season 1/Show/E01.mkv'));
+  assert.equal(t.fake.findPath('Alpha/Season 1/Show/E02.mkv'), null);
+  await new Promise((r) => setTimeout(r, 40));
+
+  // picker 遇错时禁用「保存到此目录」并支持「重试」
+  const tErr = await setup({ cid: '999' });
+  tErr.fake.missingCidListsRoot = true;
+  await tErr.app.open({ text: tErr.link, auto: true });
+  button(tErr.app.bodyEl, '选择目录').click();
+  await until(() => tErr.app.view === 'picker' && /目录 999 不存在/.test(tErr.app.bodyEl.textContent));
+  assert.equal(button(tErr.app.footEl, '保存到此目录').disabled, true);
+  tErr.setCid('0');
+  button(tErr.app.footEl, '网页当前目录').click();
+  await until(() => /该目录下没有子文件夹/.test(tErr.app.bodyEl.textContent));
+  assert.equal(button(tErr.app.footEl, '保存到此目录').disabled, false);
 });
